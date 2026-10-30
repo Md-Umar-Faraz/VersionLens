@@ -33,6 +33,7 @@ def main() -> int:
     run([sys.executable, "-m", "pip", "check"], ROOT)
     run([sys.executable, "-m", "ruff", "check", "backend", "scripts"], ROOT)
     run([sys.executable, "-m", "ruff", "format", "--check", "backend", "scripts"], ROOT)
+    run([sys.executable, "-m", "mypy", "--config-file", "backend/pyproject.toml"], ROOT)
     # Verification does not need pytest's optional cache, which can have different
     # ownership when checks alternate between sandboxed and regular terminals.
     run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider"], ROOT / "backend")

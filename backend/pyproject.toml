@@ -23,6 +23,7 @@ dev = [
     "httpx>=0.28,<1",
     "anyio>=4,<5",
     "ruff>=0.11,<1",
+    "mypy>=1.19,<2",
 ]
 
 [tool.setuptools.packages.find]
@@ -31,4 +32,11 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+follow_imports = "silent"
+files = ["backend/app/ingestion/chunk_models.py", "backend/app/ingestion/chunking.py"]
+cache_dir = ".cache/mypy"
 

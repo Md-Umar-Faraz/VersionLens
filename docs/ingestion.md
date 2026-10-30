@@ -3,7 +3,9 @@
 Implemented in `backend/app/ingestion/`. This milestone fetches **one explicitly
 approved public URL** and produces an immutable structured document. It does not
 crawl links, infer software versions, persist a corpus, chunk text, embed content,
-or invoke an LLM. The frontend and API do not call this service yet.
+or invoke an LLM. A separate [chunking module](chunking.md) now consumes its output;
+the fetcher and fetching CLI do not run chunking automatically.
+The frontend and API do not call this service yet.
 
 ## Usage
 

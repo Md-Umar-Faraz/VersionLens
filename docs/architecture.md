@@ -1,8 +1,11 @@
 # VersionLens architecture
 
-Status: the application foundation and single-document fetching/parsing are implemented.
+Status: the foundation, single-document fetching/parsing, and structure-aware chunking
+with explicit version metadata are implemented.
 The remaining ingestion pipeline and RAG architecture below are proposed.
 See [ingestion implementation and usage](ingestion.md).
+See [chunking implementation and limits](chunking.md); its current size budget uses
+Unicode characters, pending a model-specific tokenizer in a later milestone.
 
 ## Approach and boundaries
 

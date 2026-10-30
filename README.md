@@ -3,9 +3,10 @@
 **Version-aware AI documentation assistant.** Select a library and release, ask a
 technical question, and receive an answer grounded in that release's documentation.
 
-Current stage: **foundation plus single-document fetching/parsing**. The React UI
+Current stage: **foundation, single-document ingestion, and chunking**. The React UI
 checks a FastAPI liveness endpoint. A separate ingestion module/CLI fetches approved
-public HTML and Markdown documents. Versioned ingestion jobs, chunking, database
+public HTML and Markdown documents. A pure chunker adds structure-aware chunks and
+explicit library/version metadata. Versioned ingestion jobs, database
 repositories, embeddings, retrieval, generation and citations remain unimplemented.
 No model is bundled or downloaded automatically.
 
@@ -19,6 +20,7 @@ filter by the exact selected corpus before ranking; no cross-version fallback.
 See [architecture and correctness rules](docs/architecture.md),
 [environment inspection](docs/environment.md), and the [30-day roadmap](docs/roadmap.md).
 See [ingestion usage and request restrictions](docs/ingestion.md) for the new fetcher.
+See [chunking and metadata preparation](docs/chunking.md) for Milestone 3.
 
 ```text
 VersionLens/
@@ -29,7 +31,7 @@ VersionLens/
       api/                  HTTP routes and schemas
       core/                 Validated settings
       services/             Future use cases and model adapters
-      ingestion/            Safe fetching, HTML/Markdown parsing and single-document CLI
+      ingestion/            Safe fetching, parsing, chunking, metadata and fetch CLI
       retrieval/            Future version-scoped hybrid search
       database/             Future repositories and models
     tests/                  API and configuration tests
@@ -139,7 +141,8 @@ From the repository root:
 ```
 
 This checks installed Python dependency consistency, Ruff lint/formatting, Pytest,
-TypeScript, the production frontend build, and Compose syntax. It does not start
+strict mypy checking of chunking modules, TypeScript, the production frontend build,
+and Compose syntax. It does not start
 services. Compose validation uses a disposable placeholder only for parsing, never
 for database creation, and does not print interpolated configuration.
 
@@ -174,7 +177,7 @@ transitive integrity hashes are stored in `package-lock.json`; use `npm ci`.
 
 FastAPI, Uvicorn, Pydantic and Pydantic Settings provide the API foundation.
 aiohttp, Beautiful Soup and markdown-it-py provide documentation fetching and parsing.
-Pytest, HTTPX, AnyIO's test plugin and Ruff are development tools. SQLAlchemy,
+Pytest, HTTPX, AnyIO's test plugin, Ruff and mypy are development tools. SQLAlchemy,
 Psycopg, Alembic, pgvector's Python adapter, Sentence Transformers and PyTorch are deferred
 until their corresponding features. No RAG framework or Ollama SDK is needed yet.
 
