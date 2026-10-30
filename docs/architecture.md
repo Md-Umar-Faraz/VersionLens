@@ -1,6 +1,8 @@
 # VersionLens architecture
 
-Status: proposed architecture; only the application foundation is implemented.
+Status: the application foundation and single-document fetching/parsing are implemented.
+The remaining ingestion pipeline and RAG architecture below are proposed.
+See [ingestion implementation and usage](ingestion.md).
 
 ## Approach and boundaries
 

@@ -3,9 +3,11 @@
 **Version-aware AI documentation assistant.** Select a library and release, ask a
 technical question, and receive an answer grounded in that release's documentation.
 
-Current stage: **foundation only**. The React UI checks a FastAPI liveness endpoint.
-Ingestion, database repositories, embeddings, retrieval, AI generation and citations
-are designed but not implemented. No model is bundled or downloaded automatically.
+Current stage: **foundation plus single-document fetching/parsing**. The React UI
+checks a FastAPI liveness endpoint. A separate ingestion module/CLI fetches approved
+public HTML and Markdown documents. Versioned ingestion jobs, chunking, database
+repositories, embeddings, retrieval, generation and citations remain unimplemented.
+No model is bundled or downloaded automatically.
 
 ## Architecture
 
@@ -16,6 +18,7 @@ filter by the exact selected corpus before ranking; no cross-version fallback.
 
 See [architecture and correctness rules](docs/architecture.md),
 [environment inspection](docs/environment.md), and the [30-day roadmap](docs/roadmap.md).
+See [ingestion usage and request restrictions](docs/ingestion.md) for the new fetcher.
 
 ```text
 VersionLens/
@@ -26,7 +29,7 @@ VersionLens/
       api/                  HTTP routes and schemas
       core/                 Validated settings
       services/             Future use cases and model adapters
-      ingestion/            Future source parsing and chunking
+      ingestion/            Safe fetching, HTML/Markdown parsing and single-document CLI
       retrieval/            Future version-scoped hybrid search
       database/             Future repositories and models
     tests/                  API and configuration tests
@@ -154,7 +157,8 @@ Pop-Location
 ```
 
 Tests cover the liveness contract, OpenAPI schema, unknown routes, allowed/rejected
-CORS preflights, environment overrides, and invalid settings. CI runs the same
+CORS preflights, environment overrides, invalid settings, and documentation ingestion
+with request-safety and parser failure cases. CI runs the same
 foundation checks on Linux; the workflow is configured but has not been run on
 GitHub yet. Database integration and model-dependent evaluations are deferred.
 
@@ -168,9 +172,10 @@ Regenerate the snapshot deliberately in a clean Python 3.13 virtual environment
 after changes and rerun checks on Windows and CI. Frontend exact versions and
 transitive integrity hashes are stored in `package-lock.json`; use `npm ci`.
 
-FastAPI, Uvicorn, Pydantic and Pydantic Settings are direct backend runtime dependencies.
+FastAPI, Uvicorn, Pydantic and Pydantic Settings provide the API foundation.
+aiohttp, Beautiful Soup and markdown-it-py provide documentation fetching and parsing.
 Pytest, HTTPX, AnyIO's test plugin and Ruff are development tools. SQLAlchemy,
-Psycopg, Alembic, pgvector's Python adapter, parsing libraries, Sentence Transformers and PyTorch are deferred
+Psycopg, Alembic, pgvector's Python adapter, Sentence Transformers and PyTorch are deferred
 until their corresponding features. No RAG framework or Ollama SDK is needed yet.
 
 ## Next milestone
