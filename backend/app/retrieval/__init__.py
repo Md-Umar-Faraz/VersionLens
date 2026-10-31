@@ -1,1 +1,1 @@
-"""Future corpus-scoped lexical/vector retrieval and rank fusion."""
+"""Explicit corpus-scoped semantic search; lexical retrieval and fusion remain future work."""

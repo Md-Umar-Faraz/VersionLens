@@ -1,1 +1,1 @@
-"""Future use-case orchestration, model adapters, answer assembly and citation validation."""
+"""Embedding adapters and indexing orchestration; no startup work or answer generation."""

@@ -1,4 +1,4 @@
-r"""Run foundation checks without starting services or downloading models.
+r"""Run project checks without starting services or downloading models.
 
 Usage from the repository root: .venv/Scripts/python.exe scripts/verify.py
 """
@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +37,25 @@ def main() -> int:
     run([sys.executable, "-m", "mypy", "--config-file", "backend/pyproject.toml"], ROOT)
     # Verification does not need pytest's optional cache, which can have different
     # ownership when checks alternate between sandboxed and regular terminals.
-    run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider"], ROOT / "backend")
+    cache_root = ROOT / ".cache"
+    cache_root.mkdir(exist_ok=True)
+    # A fresh workspace-owned temp directory avoids cross-user ownership clashes
+    # when checks alternate between sandboxed and ordinary Windows terminals.
+    with tempfile.TemporaryDirectory(prefix="pytest-", dir=cache_root) as temporary:
+        run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "-W",
+                "error",
+                "--basetemp",
+                temporary,
+            ],
+            ROOT / "backend",
+        )
     run([npm, "run", "build"], ROOT / "frontend")
 
     docker = shutil.which("docker")
@@ -58,7 +77,9 @@ def main() -> int:
     # --quiet avoids printing interpolated secrets from an existing .env file.
     compose_env = dict(os.environ, POSTGRES_PASSWORD="validation-only-not-a-real-password")
     run([docker, "compose", "config", "--quiet"], ROOT, compose_env)
-    print("\nFoundation checks passed. No database or model service was started.")
+    print("\nProject checks passed. No database or model service was started.")
+    if not os.environ.get("VERSIONLENS_TEST_DATABASE_URL"):
+        print("Real PostgreSQL integration tests were skipped: no dedicated test URL configured.")
     return 0
 
 

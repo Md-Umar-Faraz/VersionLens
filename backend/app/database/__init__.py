@@ -1,1 +1,1 @@
-"""Future database sessions, repositories and schema models; migrations added with first schema."""
+"""Explicit PostgreSQL connections, immutable corpus repositories and versioned migrations."""

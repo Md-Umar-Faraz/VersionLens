@@ -1,4 +1,4 @@
-name: Foundation checks
+name: Project checks
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
       - run: python -m ruff check backend scripts
       - run: python -m ruff format --check backend scripts
       - run: python -m mypy --config-file backend/pyproject.toml
-      - run: python -m pytest
+      - run: python -m pytest -p no:cacheprovider -W error
         working-directory: backend
 
   frontend:

@@ -15,15 +15,26 @@ dependencies = [
     "uvicorn>=0.34,<1",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.8,<3",
+    "sqlalchemy>=2.0.55,<2.1",
+    "psycopg[binary]>=3.3.6,<4",
+    "pgvector>=0.4.2,<0.5",
+    "alembic>=1.20.1,<2",
 ]
 
 [project.optional-dependencies]
+embeddings = [
+    "sentence-transformers==6.2.0",
+    "transformers==5.22.1",
+    "torch==2.15.0",
+    "tokenizers==0.23.3",
+]
 dev = [
     "pytest>=8.3,<10",
     "httpx>=0.28,<1",
     "anyio>=4,<5",
     "ruff>=0.11,<1",
     "mypy>=1.19,<2",
+    "tokenizers==0.23.3",
 ]
 
 [tool.setuptools.packages.find]
@@ -32,11 +43,20 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+markers = ["postgres: requires an explicitly configured dedicated PostgreSQL test database"]
 
 [tool.mypy]
 python_version = "3.13"
 strict = true
 follow_imports = "silent"
-files = ["backend/app/ingestion/chunk_models.py", "backend/app/ingestion/chunking.py"]
+files = [
+    "backend/app/ingestion/chunk_models.py", "backend/app/ingestion/chunking.py",
+    "backend/app/services", "backend/app/database", "backend/app/retrieval",
+    "backend/app/core/config.py",
+]
 cache_dir = ".cache/mypy"
+
+[[tool.mypy.overrides]]
+module = ["pgvector.*"]
+ignore_missing_imports = true
 

@@ -19,5 +19,13 @@ disk space, memory budget and model licensing; agree on the download. Keep embed
 on CPU initially and cap generation concurrency. Do not add a reranker, queue or
 approximate vector index without a measured benefit.
 
-The next implementation step is a database schema and ingestion fixture for the
-chosen library/releases. Define version-isolation tests before adding generation.
+Milestone 4 now implements the database schema, transactional indexing, embedding
+provider contracts and exact scoped semantic search. Offline fixtures and real
+PostgreSQL tests establish version/profile isolation. The saved-document token
+audit found one of seven default chunks over the baseline's input limit; see
+[the audit and implementation limits](embeddings.md).
+
+Next: explicitly approve model/runtime provisioning, run a real embedding smoke
+test, and establish a small version-specific retrieval evaluation set. Measure
+the semantic baseline before adding lexical retrieval and fusion; generation is
+still a later milestone.

@@ -1,11 +1,14 @@
 # VersionLens architecture
 
-Status: the foundation, single-document fetching/parsing, and structure-aware chunking
-with explicit version metadata are implemented.
+Status: foundation, single-document fetching/parsing, structure-aware chunking,
+embedding provider contracts, transactional corpus persistence and exact semantic
+search are implemented. Real model inference remains pending explicit asset approval.
 The remaining ingestion pipeline and RAG architecture below are proposed.
 See [ingestion implementation and usage](ingestion.md).
 See [chunking implementation and limits](chunking.md); its current size budget uses
-Unicode characters, pending a model-specific tokenizer in a later milestone.
+Unicode characters. Token-based chunking remains a future refinement.
+The [Milestone 4 adapter](embeddings.md) now checks token lengths without changing
+that chunker. Oversized inputs fail before encoding or publication.
 
 ## Approach and boundaries
 
@@ -66,7 +69,13 @@ Do not merge provenance simply because the same text occurs in several versions.
 
 ## Version metadata and database management
 
-Proposed entities, not created yet:
+Implemented Milestone 4 tables are `embedding_profiles`, `documents`, `chunks`,
+`embedding_cache`, `corpora` and `corpus_chunks`. Composite foreign keys enforce
+library/release/profile membership, and corpus manifests commit atomically.
+Library and release labels currently remain explicit validated metadata; a catalog
+and active-corpus resolution are deferred. See [schema and usage](embeddings.md).
+
+The fuller proposed catalog below remains a roadmap, not the current schema:
 
 - `libraries`: stable internal ID and canonical name/slug.
 - `releases`: library ID, exact version label and immutable source revision.
@@ -81,11 +90,11 @@ use composite foreign keys where a repeated corpus ID could otherwise disagree.
 Expose a corpus only after ingestion succeeds atomically. Re-ingestion creates a
 new revision; promote it transactionally so requests never see a partial corpus.
 
-Choose a supported embedding dimension before the first schema migration. Changing
-models/dimensions requires a distinct corpus/index and re-embedding, never mixing
-incompatible vectors. Add SQLAlchemy, Psycopg, pgvector's Python adapter and Alembic
-with the first persisted feature, after verifying their Python 3.13 distributions.
-Schema changes will use Alembic; do not create tables opportunistically on API startup.
+The baseline dimension is 384. The vector cache can store distinct dimensions with
+profile-linked dimension constraints; a materialized corpus filter isolates rows
+before distance calculations. A model/profile change creates a separate corpus and
+embedding-cache identity. SQLAlchemy, Psycopg, pgvector and Alembic now implement
+these boundaries. Migrations never run opportunistically on API startup.
 
 ## Retrieval correctness
 
@@ -112,10 +121,11 @@ or iterative scans. Record retrieval settings in evaluation results.
 
 ## Embeddings, generation, and citations
 
-Start with a small Sentence Transformers embedding model on CPU to leave GPU memory
-for Ollama. The exact model, revision, normalization and dimensions will be chosen
-after a retrieval benchmark and download approval. Cache embeddings by content hash
-plus model revision, retaining independent corpus membership.
+The proposed baseline is Sentence Transformers `all-MiniLM-L6-v2` on CPU, pinned
+to an immutable model revision and normalized 384-dimensional vectors. It has not
+yet undergone real inference or retrieval benchmarking. Token preflight uses the
+model's 256-token limit; there is no silent truncation. Cache embeddings by content
+hash and full embedding-profile identity, retaining independent corpus membership.
 
 Benchmark `qwen3:4b` with modest context (initially 4K tokens), bounded output, one
 generation at a time, and measured VRAM/latency. The approximately 2.5 GB quantized

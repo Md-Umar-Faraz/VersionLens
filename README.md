@@ -3,24 +3,27 @@
 **Version-aware AI documentation assistant.** Select a library and release, ask a
 technical question, and receive an answer grounded in that release's documentation.
 
-Current stage: **foundation, single-document ingestion, and chunking**. The React UI
+Current stage: **foundation, ingestion, chunking, embeddings and vector persistence**. The React UI
 checks a FastAPI liveness endpoint. A separate ingestion module/CLI fetches approved
 public HTML and Markdown documents. A pure chunker adds structure-aware chunks and
-explicit library/version metadata. Versioned ingestion jobs, database
-repositories, embeddings, retrieval, generation and citations remain unimplemented.
+explicit library/version metadata. Explicit Python services now provide lazy local
+embedding adapters, transactional PostgreSQL/pgvector indexing and corpus-scoped
+semantic search. Real model execution remains unverified pending model approval.
+Ingestion jobs, hybrid retrieval, generation and citation assembly remain unimplemented.
 No model is bundled or downloaded automatically.
 
 ## Architecture
 
 React + TypeScript + Tailwind communicate with a modular FastAPI backend.
-PostgreSQL will provide metadata storage, full-text search and pgvector similarity
-search. Ollama will serve the local generation model. Both retrieval branches must
+PostgreSQL provides corpus metadata storage and exact pgvector similarity search.
+Full-text search and Ollama generation remain planned. Both future retrieval branches must
 filter by the exact selected corpus before ranking; no cross-version fallback.
 
 See [architecture and correctness rules](docs/architecture.md),
 [environment inspection](docs/environment.md), and the [30-day roadmap](docs/roadmap.md).
 See [ingestion usage and request restrictions](docs/ingestion.md) for the new fetcher.
 See [chunking and metadata preparation](docs/chunking.md) for Milestone 3.
+See [embeddings, token audit and database setup](docs/embeddings.md) for Milestone 4.
 
 ```text
 VersionLens/
@@ -30,13 +33,15 @@ VersionLens/
     app/
       api/                  HTTP routes and schemas
       core/                 Validated settings
-      services/             Future use cases and model adapters
+      services/             Embedding provider protocols, local adapter and indexing
       ingestion/            Safe fetching, parsing, chunking, metadata and fetch CLI
-      retrieval/            Future version-scoped hybrid search
-      database/             Future repositories and models
-    tests/                  API and configuration tests
+      retrieval/            Explicit corpus-scoped semantic search
+      database/             PostgreSQL schema, connections and vector repository
+    migrations/             Alembic application schema revisions
+    tests/                  API, ingestion, chunking, embedding and database tests
     pyproject.toml          Dependency intent and Pytest configuration
     requirements-dev.lock   Exact development dependency versions
+    requirements-embeddings.lock  Optional resolved Windows CPU model runtime
   docs/                     Architecture, environment and roadmap
   scripts/                  Verification and PostgreSQL initialization
   .github/workflows/ci.yml   Backend, frontend and Compose checks
@@ -82,7 +87,7 @@ npm.cmd run dev
 
 Open **http://127.0.0.1:5173**. The UI should report **API connected · v0.1.0**.
 API documentation is at **http://127.0.0.1:8000/docs**. Stop either process with
-Ctrl+C. Database and Ollama are not required for this milestone.
+Ctrl+C. Database and Ollama are not required for the UI or liveness endpoint.
 
 The frontend calls `/api/v1/health/live` through Vite's `/api` proxy. Production
 hosting must provide the same `/api` routing; `vite preview` alone does not connect
@@ -99,10 +104,10 @@ file. Unknown `.env` fields and invalid values fail at startup.
 The root `.env` belongs to Docker Compose and is separate from backend settings.
 All real `.env` files are ignored by Git. No API keys or paid services are required.
 
-## Optional database setup — not run during foundation creation
+## Optional application database setup
 
 This step pulls a PostgreSQL/pgvector image and starts a container. Run it only
-when ready to begin database work. The initial foundation neither needs nor starts it.
+after approving database startup. The UI and API liveness check do not start it.
 
 Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` to your own strong password
 before continuing. Compose rejects an empty password. Do not commit `.env`.
@@ -127,7 +132,10 @@ major; pin a tested image digest before deployment.
 `scripts/init-db.sql` enables pgvector only when the volume is first initialized.
 It is not a migration system. Existing volumes do not rerun initialization scripts;
 changing a password in `.env` also does not rotate an existing DB password.
-Use migrations for future schema changes. `docker compose down` stops/removes
+After configuring `VERSIONLENS_DATABASE_URL` in the backend environment, apply the
+application schema with `.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini upgrade head`.
+See [database and model instructions](docs/embeddings.md) before indexing.
+`docker compose down` stops/removes
 containers while retaining the volume. Avoid `down -v` unless you intend to delete
 all local database data. The development database user is a bootstrap superuser;
 create a restricted application role before deployment.
@@ -141,7 +149,8 @@ From the repository root:
 ```
 
 This checks installed Python dependency consistency, Ruff lint/formatting, Pytest,
-strict mypy checking of chunking modules, TypeScript, the production frontend build,
+strict mypy checking of chunking and new embedding/database/search modules, TypeScript,
+the production frontend build,
 and Compose syntax. It does not start
 services. Compose validation uses a disposable placeholder only for parsing, never
 for database creation, and does not print interpolated configuration.
@@ -159,11 +168,12 @@ npm.cmd run build
 Pop-Location
 ```
 
-Tests cover the liveness contract, OpenAPI schema, unknown routes, allowed/rejected
-CORS preflights, environment overrides, invalid settings, and documentation ingestion
-with request-safety and parser failure cases. CI runs the same
-foundation checks on Linux; the workflow is configured but has not been run on
-GitHub yet. Database integration and model-dependent evaluations are deferred.
+Tests cover API/configuration, ingestion security, chunking, embedding contracts,
+idempotent indexing, token overflow, scoped search and database failure behavior.
+Real PostgreSQL integration tests require an explicitly configured dedicated test
+database; they visibly skip otherwise. Tests never start containers or download
+models. CI runs offline checks on Linux, with a separately triggered database
+workflow. These workflows have not been run on GitHub. Real model evaluation remains deferred.
 
 ## Dependency policy
 
@@ -177,12 +187,13 @@ transitive integrity hashes are stored in `package-lock.json`; use `npm ci`.
 
 FastAPI, Uvicorn, Pydantic and Pydantic Settings provide the API foundation.
 aiohttp, Beautiful Soup and markdown-it-py provide documentation fetching and parsing.
-Pytest, HTTPX, AnyIO's test plugin, Ruff and mypy are development tools. SQLAlchemy,
-Psycopg, Alembic, pgvector's Python adapter, Sentence Transformers and PyTorch are deferred
-until their corresponding features. No RAG framework or Ollama SDK is needed yet.
+SQLAlchemy, Psycopg, Alembic and pgvector provide persistence. Pytest, HTTPX, AnyIO's
+test plugin, Ruff, mypy and tokenizer audit tooling support verification.
+Sentence Transformers and CPU PyTorch have a separate optional resolved dependency
+snapshot; weights are not included. No RAG framework or Ollama SDK is needed yet.
 
 ## Next milestone
 
-Choose one library and two releases with demonstrably different APIs. Introduce
-the versioned corpus schema, migrations and a small deterministic ingestion fixture,
-then prove version isolation before adding embedding and generation models.
+Approve a real embedding-model smoke test, then build a version-specific retrieval
+evaluation set for one library and two releases. Measure the semantic baseline
+before implementing lexical retrieval and hybrid fusion. Generation remains a later milestone.
