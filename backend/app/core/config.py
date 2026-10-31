@@ -1,12 +1,14 @@
 """Validated, environment-based configuration; no machine-specific settings."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
+
+from app.services.generation.models import GenerationConfig
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,6 +20,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="forbid",
         hide_input_in_errors=True,
+        env_nested_delimiter="__",
     )
 
     environment: Literal["local", "test", "production"] = "local"
@@ -26,9 +29,34 @@ class Settings(BaseSettings):
     database_statement_timeout_ms: int = Field(default=30_000, ge=100, le=120_000)
     embedding_cache_dir: Path = BACKEND_ROOT.parent / "models" / "huggingface"
     embedding_batch_size: int = Field(default=16, ge=1, le=64)
+    generation: GenerationConfig = Field(default_factory=GenerationConfig)
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
+
+    @field_validator("generation", mode="before")
+    @classmethod
+    def parse_generation_environment(cls, value: Any) -> Any:
+        # Environment variables are text. Convert only bounded decimal values
+        # at this boundary; provider contracts still reject bools/floats/coercion.
+        if isinstance(value, dict):
+            value = dict(value)
+            for name in (
+                "context_tokens",
+                "output_tokens",
+                "template_reserve",
+                "timeout_seconds",
+                "response_bytes",
+            ):
+                item = value.get(name)
+                if (
+                    isinstance(item, str)
+                    and 1 <= len(item) <= 7
+                    and item.isascii()
+                    and item.isdecimal()
+                ):
+                    value[name] = int(item)
+        return value
 
     @field_validator("database_url")
     @classmethod

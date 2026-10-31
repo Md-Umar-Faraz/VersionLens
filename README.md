@@ -3,14 +3,16 @@
 **Version-aware AI documentation assistant.** Select a library and release, ask a
 technical question, and receive an answer grounded in that release's documentation.
 
-Current stage: **foundation through hybrid retrieval (Milestones 1–5)**. The React UI
+Current stage: **local answer integration (Milestones 1–6)**. The React UI
 checks a FastAPI liveness endpoint. A separate ingestion module/CLI fetches approved
 public HTML and Markdown documents. A pure chunker adds structure-aware chunks and
 explicit library/version metadata. Explicit Python services now provide lazy local
 embedding adapters, transactional PostgreSQL/pgvector indexing and corpus-scoped
-semantic and keyword search with Reciprocal Rank Fusion. Real model execution
-remains unverified pending model approval. Ingestion jobs, generation and citation
-assembly remain unimplemented.
+semantic and keyword search with Reciprocal Rank Fusion. `POST /api/v1/answers`
+adds bounded evidence selection, a replaceable local Ollama provider, structured
+claims, source citations and explicit abstention/error results. Real model execution
+remains unverified pending separate model approval. Ingestion jobs and the frontend
+answer workflow remain unimplemented.
 No model is bundled or downloaded automatically.
 
 ## Architecture
@@ -28,6 +30,9 @@ See [embeddings, token audit and database setup](docs/embeddings.md) for Milesto
 See [hybrid retrieval, parser limitations and migration 0002](docs/hybrid-retrieval.md)
 for Milestone 5. Existing databases must apply `alembic upgrade head` before using
 the new schema; the generated search column/index can lock a populated table.
+See [local answers, configuration and limitations](docs/ollama-integration.md)
+for Milestone 6. No new migration or dependency is needed. Live answers require
+separately approved embedding/generation assets and an indexed ready corpus.
 
 ```text
 VersionLens/
@@ -37,9 +42,9 @@ VersionLens/
     app/
       api/                  HTTP routes and schemas
       core/                 Validated settings
-      services/             Embedding provider protocols, local adapter and indexing
+      services/             Embeddings, indexing, answer service and local generation
       ingestion/            Safe fetching, parsing, chunking, metadata and fetch CLI
-      retrieval/            Independent semantic/keyword search and RRF fusion
+      retrieval/            Semantic/keyword search, RRF and bounded evidence selection
       database/             PostgreSQL schema, connections and scoped repositories
     migrations/             Alembic application schema revisions
     tests/                  API, ingestion, chunking, embedding and database tests

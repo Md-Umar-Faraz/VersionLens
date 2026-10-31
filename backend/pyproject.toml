@@ -53,6 +53,7 @@ files = [
     "backend/app/ingestion/chunk_models.py", "backend/app/ingestion/chunking.py",
     "backend/app/services", "backend/app/database", "backend/app/retrieval",
     "backend/app/core/config.py",
+    "backend/app/api", "backend/app/main.py",
 ]
 cache_dir = ".cache/mypy"
 

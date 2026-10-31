@@ -32,6 +32,20 @@ async def test_liveness_contract_without_external_services(client):
     }
 
 
+async def test_app_creation_and_liveness_never_construct_model_or_database(monkeypatch):
+    from unittest.mock import Mock
+
+    builder = Mock(side_effect=AssertionError("Unexpected answer dependency initialization"))
+    monkeypatch.setattr("app.api.dependencies.AnswerRuntime._build", builder)
+    application = create_app(Settings(_env_file=None))
+    async with application.router.lifespan_context(application):
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://test"
+        ) as test_client:
+            assert (await test_client.get("/api/v1/health/live")).status_code == 200
+    builder.assert_not_called()
+
+
 async def test_openapi_exposes_liveness_contract(client):
     schema = (await client.get("/openapi.json")).json()
     operation = schema["paths"]["/api/v1/health/live"]["get"]

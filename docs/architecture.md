@@ -3,8 +3,10 @@
 Status: foundation, single-document fetching/parsing, structure-aware chunking,
 embedding provider contracts, transactional corpus persistence and exact semantic
 search are implemented. Milestone 5 adds scoped PostgreSQL keyword retrieval and
-weighted Reciprocal Rank Fusion. Real model inference remains pending explicit asset approval.
-The remaining ingestion pipeline and RAG architecture below are proposed.
+weighted Reciprocal Rank Fusion. Milestone 6 adds evidence selection, local Ollama
+generation contracts, validated citations and a non-streaming answer endpoint.
+Real model inference remains pending explicit asset approval. Remaining ingestion
+jobs, catalog, production deployment and frontend answer workflow are proposed.
 See [ingestion implementation and usage](ingestion.md).
 See [chunking implementation and limits](chunking.md); its current size budget uses
 Unicode characters. Token-based chunking remains a future refinement.
@@ -12,6 +14,8 @@ The [Milestone 4 adapter](embeddings.md) now checks token lengths without changi
 that chunker. Oversized inputs fail before encoding or publication.
 See [hybrid retrieval](hybrid-retrieval.md) for query semantics, migration `0002`,
 failure behavior and the limits of deterministic evaluation.
+See [local answer integration](ollama-integration.md) for implemented provider,
+budgeting, citation validation, error contracts and factual-grounding limitations.
 
 ## Approach and boundaries
 
@@ -151,13 +155,15 @@ evaluate claim support separately using a curated answer set and human review.
 
 ## Frontend and API contract
 
-Implemented: `GET /api/v1/health/live` and FastAPI's `/docs` and `/openapi.json`.
+Implemented: `GET /api/v1/health/live`, `POST /api/v1/answers`, and FastAPI's `/docs`
+and `/openapi.json`.
 Liveness means the process responds, not that PostgreSQL or Ollama is ready.
 
-Later: library/version catalog endpoints and `POST /api/v1/answers`, taking a question
-and an explicit release selection. Return the resolved scope, answer, evidence
-citations, an insufficient-evidence state, and a request ID. Start with JSON;
-introduce streaming after citation and error semantics are stable.
+Answers require a question and all four explicit scope fields; there is no catalog
+or automatic active-corpus resolution. Results include scope, claims, citations,
+unanswered aspects, omissions and generation metadata. Missing dependencies fail
+explicitly without changing liveness. Catalog endpoints, request tracing and
+streaming remain future work.
 
 The frontend uses relative `/api` requests. Vite proxies them to `127.0.0.1:8000`
 during development; production hosting must route `/api` to FastAPI as well.

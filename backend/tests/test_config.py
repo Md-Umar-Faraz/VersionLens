@@ -42,3 +42,62 @@ def test_invalid_cors_origins_fail_fast(origin):
 def test_valid_cors_origins_are_preserved():
     origins = ["http://localhost:5173", "https://docs.example", "http://[::1]:5173"]
     assert Settings(_env_file=None, cors_origins=origins).cors_origins == origins
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com:11434",
+        "http://localhost:11434",
+        "http://127.1:11434",
+        "http://127.0.0.1:11434/",
+        "http://127.0.0.1:11434?",
+        "http://127.0.0.1:11434#",
+        "http://user:password@127.0.0.1:11434",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1",
+        " http://127.0.0.1:11434",
+        "http://127.0.0.1:11434\n",
+        "http://[::ffff:127.0.0.1]:11434",
+    ],
+)
+def test_ollama_requires_numeric_loopback_origin(url):
+    from app.services.generation.models import GenerationConfig
+
+    with pytest.raises(ValidationError):
+        GenerationConfig(base_url=url)
+
+
+@pytest.mark.parametrize("model", ["qwen3", "qwen3:4b-cloud", "../qwen:4b", "other/model:1"])
+def test_ollama_requires_explicit_local_model_tag(model):
+    from app.services.generation.models import GenerationConfig
+
+    with pytest.raises(ValidationError):
+        GenerationConfig(model=model)
+
+
+def test_generation_settings_from_environment(monkeypatch):
+    monkeypatch.setenv("VERSIONLENS_GENERATION__TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__CONTEXT_TOKENS", "4096")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__BASE_URL", "http://[::1]:11434")
+    settings = Settings(_env_file=None)
+    assert settings.generation.timeout_seconds == 90
+    assert settings.generation.base_url == "http://[::1]:11434"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"context_tokens": True},
+        {"timeout_seconds": 0},
+        {"output_tokens": 2049},
+        {"context_tokens": 2048, "output_tokens": 2048},
+        {"template_reserve": 0},
+    ],
+)
+def test_generation_invalid_limits(options):
+    from app.services.generation.models import GenerationConfig
+
+    with pytest.raises(ValidationError):
+        GenerationConfig(**options)

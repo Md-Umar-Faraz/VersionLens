@@ -29,7 +29,12 @@ Milestone 5 adds PostgreSQL keyword retrieval and weighted RRF, with populated-s
 migration checks and deterministic ranking/evaluation fixtures. Technical-identifier
 parser limitations and synthetic metrics are documented in [hybrid retrieval](hybrid-retrieval.md).
 
-Next: explicitly approve model/runtime provisioning, run a real embedding smoke
-test, and establish a representative version-specific retrieval evaluation set.
-Compare semantic-only, keyword-only and hybrid retrieval before tuning defaults.
-Generation is still a later milestone.
+Milestone 6 adds local generation contracts, bounded evidence selection, citations,
+abstention and the answers API. Deterministic tests cover the orchestration and
+transport contracts; real inference is still pending explicit approval. See
+[local answer integration](ollama-integration.md).
+
+Next: explicitly approve model/runtime provisioning and live embedding/Ollama smoke
+tests, then establish a representative version-specific retrieval and answer
+evaluation set. Compare retrieval baselines, claim support and abstention before
+tuning defaults or adding a frontend answer workflow.
