@@ -13,7 +13,7 @@ from sqlalchemy.exc import OperationalError
 from app.core.config import Settings
 from app.database.connection import create_database_engine
 from app.database.contracts import StorageError, prepare_plan
-from app.database.postgres import PostgresVectorRepository, search_statement
+from app.database.postgres import PostgresVectorRepository, keyword_statement, search_statement
 from app.database.schema import cache, members
 
 
@@ -109,3 +109,17 @@ def test_database_failure_is_wrapped_without_exposing_parameters():
     with pytest.raises(StorageError) as caught:
         repo.contains(prepare_plan(make_chunks(), PROFILE, "r1"))
     assert "private" not in str(caught.value) and "secret" not in str(caught.value)
+
+
+def test_keyword_sql_is_parameterized_and_scope_precedes_limit():
+    scope = prepare_plan(make_chunks(), PROFILE, "r1").scope
+    query = "'); DROP TABLE chunks; --"
+    compiled = keyword_statement(scope, query, 5).compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert query not in sql and query in compiled.params.values()
+    assert "plainto_tsquery('pg_catalog.simple'::regconfig" in sql
+    assert "ts_rank_cd" in sql and "@@" in sql
+    for name in ("corpus_id", "library_name", "version", "profile_id", "state"):
+        assert f"corpora.{name} =" in sql
+    assert sql.index("WHERE") < sql.index("ORDER BY") < sql.index("LIMIT")
+    assert "chunks.chunk_id" in sql.split("ORDER BY")[1]

@@ -2,13 +2,16 @@
 
 Status: foundation, single-document fetching/parsing, structure-aware chunking,
 embedding provider contracts, transactional corpus persistence and exact semantic
-search are implemented. Real model inference remains pending explicit asset approval.
+search are implemented. Milestone 5 adds scoped PostgreSQL keyword retrieval and
+weighted Reciprocal Rank Fusion. Real model inference remains pending explicit asset approval.
 The remaining ingestion pipeline and RAG architecture below are proposed.
 See [ingestion implementation and usage](ingestion.md).
 See [chunking implementation and limits](chunking.md); its current size budget uses
 Unicode characters. Token-based chunking remains a future refinement.
 The [Milestone 4 adapter](embeddings.md) now checks token lengths without changing
 that chunker. Oversized inputs fail before encoding or publication.
+See [hybrid retrieval](hybrid-retrieval.md) for query semantics, migration `0002`,
+failure behavior and the limits of deterministic evaluation.
 
 ## Approach and boundaries
 
@@ -106,12 +109,15 @@ release and pin it for that request and any conversation context.
 
 Both branches apply `WHERE corpus_id = :corpus_id` in the database query:
 
-1. PostgreSQL full-text search for lexical matches; start with the `simple`
-   configuration and evaluate identifier/token handling on technical documents.
+1. PostgreSQL full-text search uses a generated `tsvector`/GIN index over original
+   chunk content, `pg_catalog.simple`, plain-text AND queries and `ts_rank_cd`.
+   Real database tests document identifier/token handling limitations.
 2. pgvector cosine similarity for semantic matches, initially exact search over
    the scoped corpus for a correctness baseline.
-3. Reciprocal rank fusion over chunk IDs; bounded top-k evidence selection with
-   redundancy control. Rank-based fusion avoids comparing incompatible raw scores.
+3. Weighted Reciprocal Rank Fusion over chunk IDs, with bounded candidate lists,
+   stable deduplication and deterministic ties. Scope/metadata conflicts and either
+   branch failing abort the hybrid request. Rank-based fusion avoids comparing
+   incompatible raw scores; further redundancy control remains future work.
 
 Assert that all returned chunks belong to the requested corpus. Do not perform a
 global top-k search followed by application-side version filtering: it loses valid

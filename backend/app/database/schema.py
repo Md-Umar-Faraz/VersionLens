@@ -4,8 +4,10 @@ from pgvector.sqlalchemy import VECTOR
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    Computed,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     MetaData,
     String,
@@ -13,7 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 
 metadata = MetaData()
 
@@ -44,12 +46,21 @@ chunks = Table(
     Column("version", String(100), nullable=False),
     Column("content_hash", String(64), nullable=False),
     Column("payload", JSONB, nullable=False),
+    Column(
+        "search_vector",
+        TSVECTOR,
+        Computed(
+            "to_tsvector('pg_catalog.simple'::regconfig, coalesce(payload ->> 'content', ''))",
+            persisted=True,
+        ),
+    ),
     UniqueConstraint("chunk_id", "document_id", "library_name", "version", "content_hash"),
     ForeignKeyConstraint(
         ["document_id", "library_name", "version"],
         ["documents.document_id", "documents.library_name", "documents.version"],
     ),
 )
+Index("ix_chunks_search_vector", chunks.c.search_vector, postgresql_using="gin")
 cache = Table(
     "embedding_cache",
     metadata,

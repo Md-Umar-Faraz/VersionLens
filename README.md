@@ -3,20 +3,21 @@
 **Version-aware AI documentation assistant.** Select a library and release, ask a
 technical question, and receive an answer grounded in that release's documentation.
 
-Current stage: **foundation, ingestion, chunking, embeddings and vector persistence**. The React UI
+Current stage: **foundation through hybrid retrieval (Milestones 1–5)**. The React UI
 checks a FastAPI liveness endpoint. A separate ingestion module/CLI fetches approved
 public HTML and Markdown documents. A pure chunker adds structure-aware chunks and
 explicit library/version metadata. Explicit Python services now provide lazy local
 embedding adapters, transactional PostgreSQL/pgvector indexing and corpus-scoped
-semantic search. Real model execution remains unverified pending model approval.
-Ingestion jobs, hybrid retrieval, generation and citation assembly remain unimplemented.
+semantic and keyword search with Reciprocal Rank Fusion. Real model execution
+remains unverified pending model approval. Ingestion jobs, generation and citation
+assembly remain unimplemented.
 No model is bundled or downloaded automatically.
 
 ## Architecture
 
 React + TypeScript + Tailwind communicate with a modular FastAPI backend.
-PostgreSQL provides corpus metadata storage and exact pgvector similarity search.
-Full-text search and Ollama generation remain planned. Both future retrieval branches must
+PostgreSQL provides corpus metadata, exact pgvector similarity and full-text search.
+Both retrieval branches
 filter by the exact selected corpus before ranking; no cross-version fallback.
 
 See [architecture and correctness rules](docs/architecture.md),
@@ -24,6 +25,9 @@ See [architecture and correctness rules](docs/architecture.md),
 See [ingestion usage and request restrictions](docs/ingestion.md) for the new fetcher.
 See [chunking and metadata preparation](docs/chunking.md) for Milestone 3.
 See [embeddings, token audit and database setup](docs/embeddings.md) for Milestone 4.
+See [hybrid retrieval, parser limitations and migration 0002](docs/hybrid-retrieval.md)
+for Milestone 5. Existing databases must apply `alembic upgrade head` before using
+the new schema; the generated search column/index can lock a populated table.
 
 ```text
 VersionLens/
@@ -35,8 +39,8 @@ VersionLens/
       core/                 Validated settings
       services/             Embedding provider protocols, local adapter and indexing
       ingestion/            Safe fetching, parsing, chunking, metadata and fetch CLI
-      retrieval/            Explicit corpus-scoped semantic search
-      database/             PostgreSQL schema, connections and vector repository
+      retrieval/            Independent semantic/keyword search and RRF fusion
+      database/             PostgreSQL schema, connections and scoped repositories
     migrations/             Alembic application schema revisions
     tests/                  API, ingestion, chunking, embedding and database tests
     pyproject.toml          Dependency intent and Pytest configuration
@@ -170,6 +174,8 @@ Pop-Location
 
 Tests cover API/configuration, ingestion security, chunking, embedding contracts,
 idempotent indexing, token overflow, scoped search and database failure behavior.
+Hybrid tests cover RRF, duplicate handling, explicit branch failures, realistic
+identifier parsing, populated migrations and deterministic relevance fixtures.
 Real PostgreSQL integration tests require an explicitly configured dedicated test
 database; they visibly skip otherwise. Tests never start containers or download
 models. CI runs offline checks on Linux, with a separately triggered database
@@ -195,5 +201,6 @@ snapshot; weights are not included. No RAG framework or Ollama SDK is needed yet
 ## Next milestone
 
 Approve a real embedding-model smoke test, then build a version-specific retrieval
-evaluation set for one library and two releases. Measure the semantic baseline
-before implementing lexical retrieval and hybrid fusion. Generation remains a later milestone.
+evaluation set for one library and two releases. Compare semantic-only, keyword-only
+and hybrid retrieval on representative queries; synthetic fixture results do not
+establish real-model quality. Generation remains a later milestone.

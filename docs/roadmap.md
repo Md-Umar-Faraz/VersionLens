@@ -25,7 +25,11 @@ PostgreSQL tests establish version/profile isolation. The saved-document token
 audit found one of seven default chunks over the baseline's input limit; see
 [the audit and implementation limits](embeddings.md).
 
+Milestone 5 adds PostgreSQL keyword retrieval and weighted RRF, with populated-schema
+migration checks and deterministic ranking/evaluation fixtures. Technical-identifier
+parser limitations and synthetic metrics are documented in [hybrid retrieval](hybrid-retrieval.md).
+
 Next: explicitly approve model/runtime provisioning, run a real embedding smoke
-test, and establish a small version-specific retrieval evaluation set. Measure
-the semantic baseline before adding lexical retrieval and fusion; generation is
-still a later milestone.
+test, and establish a representative version-specific retrieval evaluation set.
+Compare semantic-only, keyword-only and hybrid retrieval before tuning defaults.
+Generation is still a later milestone.

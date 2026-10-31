@@ -6,7 +6,7 @@ from dataclasses import asdict
 from typing import Any
 from urllib.parse import urldefrag
 
-from sqlalchemy import Connection, Engine, Table, and_, select, text, update
+from sqlalchemy import Connection, Engine, Table, and_, func, literal_column, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -21,6 +21,7 @@ from app.database.contracts import (
 )
 from app.database.schema import cache, chunks, corpora, documents, members, profiles
 from app.ingestion.chunk_models import ChunkPart, DocumentChunk
+from app.retrieval.models import validate_request
 from app.services.embeddings.models import EmbeddingProfile, Vector, validate_vectors
 
 
@@ -74,11 +75,54 @@ def search_statement(scope: CorpusScope, vector: Vector, top_k: int) -> Any:
     )
 
 
+def keyword_statement(scope: CorpusScope, query: str, top_k: int) -> Any:
+    tsquery = func.plainto_tsquery(literal_column("'pg_catalog.simple'::regconfig"), query)
+    rank = func.ts_rank_cd(chunks.c.search_vector, tsquery)
+    # Both the scope predicate and @@ apply in SQL before ORDER BY/LIMIT. Do
+    # not materialize all chunks first: PostgreSQL may use the GIN index here.
+    return (
+        select(chunks.c.payload, rank.label("score"))
+        .select_from(
+            corpora.join(members, corpora.c.corpus_id == members.c.corpus_id).join(
+                chunks, chunks.c.chunk_id == members.c.chunk_id
+            )
+        )
+        .where(_scope_filter(scope), chunks.c.search_vector.op("@@")(tsquery))
+        .order_by(rank.desc(), chunks.c.chunk_id)
+        .limit(top_k)
+    )
+
+
 class PostgresVectorRepository:
     def __init__(self, engine: Engine):
         if engine.dialect.name != "postgresql":
             raise ValueError("This repository requires PostgreSQL with pgvector")
         self.engine = engine
+
+    def keyword_search(self, scope: CorpusScope, query: str, top_k: int) -> tuple[SearchHit, ...]:
+        validate_request(query, top_k)
+        try:
+            with self.engine.connect() as connection:
+                if (
+                    connection.execute(
+                        select(corpora.c.corpus_id).where(_scope_filter(scope))
+                    ).first()
+                    is None
+                ):
+                    raise CorpusNotFound("No ready corpus exists for the exact requested scope")
+                rows = connection.execute(keyword_statement(scope, query, top_k)).mappings()
+                hits = []
+                for row in rows:
+                    payload = dict(row["payload"])
+                    payload["heading_path"] = tuple(payload["heading_path"])
+                    payload["parts"] = tuple(ChunkPart(**p) for p in payload["parts"])
+                    chunk = DocumentChunk(**payload)
+                    if (chunk.library_name, chunk.version) != (scope.library_name, scope.version):
+                        raise MetadataConflict("Stored chunk violates requested scope")
+                    hits.append(SearchHit(chunk, float(row["score"]), scope))
+                return tuple(hits)
+        except SQLAlchemyError as error:
+            raise StorageError("Keyword search failed") from error
 
     def contains(self, plan: IndexPlan) -> bool:
         try:

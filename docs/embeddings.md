@@ -5,6 +5,10 @@ corpus indexing and semantic search. It adds no HTTP route, frontend behavior,
 LLM, answer generation, comparison, lexical search or hybrid retrieval. Existing
 fetching, parsing and chunking remain unchanged.
 
+This page records Milestone 4. [Milestone 5](hybrid-retrieval.md) now adds lexical
+search/RRF and migration `0002`, preserving the semantic interface and original
+records. Apply the current migration head when setting up the database.
+
 ## Token audit before implementation
 
 On 2026-10-31, the only saved live document available in this workspace was the

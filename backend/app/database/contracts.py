@@ -187,3 +187,9 @@ class VectorRepository(Protocol):
     def search(
         self, scope: CorpusScope, profile: EmbeddingProfile, vector: Vector, top_k: int
     ) -> tuple[SearchHit, ...]: ...
+
+
+class KeywordRepository(Protocol):
+    def keyword_search(self, scope: CorpusScope, query: str, top_k: int) -> tuple[SearchHit, ...]:
+        """Return keyword-ranked chunks from this exact ready corpus, or raise."""
+        ...
