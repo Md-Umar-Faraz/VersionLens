@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.answers import router as answers_router
+from app.api.corpora import router as corpora_router
 from app.api.dependencies import AnswerRuntime
 from app.api.health import router as health_router
 from app.core.config import Settings
@@ -31,6 +32,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.answer_runtime = AnswerRuntime(settings)
+    application.state.catalog_settings = settings
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -40,6 +42,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.include_router(health_router, prefix="/api/v1")
     application.include_router(answers_router, prefix="/api/v1")
+    application.include_router(corpora_router, prefix="/api/v1")
     return application
 
 
