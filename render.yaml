@@ -1,0 +1,62 @@
+services:
+  - type: web
+    name: versionlens-api
+    runtime: docker
+    plan: free
+    dockerfilePath: backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v1/health/live
+    envVars:
+      - key: VERSIONLENS_ENVIRONMENT
+        value: production
+      - key: VERSIONLENS_EMBEDDING_CACHE_DIR
+        value: /app/models/huggingface
+      - key: VERSIONLENS_DATABASE_PGBOUNCER
+        value: "true"
+      - key: VERSIONLENS_DATABASE_POOL_SIZE
+        value: "3"
+      - key: VERSIONLENS_DATABASE_MAX_OVERFLOW
+        value: "2"
+      - key: VERSIONLENS_TRUST_PROXY_HEADERS
+        value: "true"
+      - key: VERSIONLENS_ANSWER_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: VERSIONLENS_ANSWER_RATE_LIMIT_PER_MINUTE
+        value: "5"
+      - key: VERSIONLENS_ANSWER_RATE_LIMIT_PER_DAY
+        value: "20"
+      - key: VERSIONLENS_ANSWER_GLOBAL_DAILY_CAP
+        value: "35"
+      - key: VERSIONLENS_GENERATION__PROVIDER
+        value: openrouter
+      - key: VERSIONLENS_GENERATION__BASE_URL
+        value: https://openrouter.ai/api/v1
+      - key: VERSIONLENS_GENERATION__MODEL
+        value: openrouter/free
+      - key: VERSIONLENS_GENERATION__REASONING_EFFORT
+        value: none
+      - key: VERSIONLENS_DATABASE_URL
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: VERSIONLENS_API_KEY
+        sync: false
+      # Set explicitly (e.g. ["https://<your-static-site>.onrender.com"]) if cross-origin browser requests are used; never wildcard *.
+      - key: VERSIONLENS_CORS_ORIGINS
+        sync: false
+
+  # Assumes https://versionlens-api.onrender.com is assigned; update destination
+  # (and VERSIONLENS_CORS_ORIGINS if needed) when Render assigns the actual hostname.
+  - type: web
+    name: versionlens-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci --ignore-scripts && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /api/*
+        destination: https://versionlens-api.onrender.com/api/*
+      - type: rewrite
+        source: /*
+        destination: /index.html
