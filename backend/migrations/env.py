@@ -3,7 +3,7 @@
 from alembic import context
 
 from app.core.config import Settings
-from app.database.connection import create_database_engine
+from app.database.connection import create_admin_database_engine
 from app.database.schema import metadata
 
 
@@ -25,7 +25,7 @@ def run_migrations():
         with context.begin_transaction():
             context.run_migrations()
         return
-    engine = create_database_engine(Settings())
+    engine = create_admin_database_engine(Settings())
     try:
         with engine.connect() as connection:
             context.configure(connection=connection, target_metadata=metadata)

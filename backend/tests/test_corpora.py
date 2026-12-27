@@ -61,11 +61,11 @@ def database():
     engine.dispose()
 
 
-def seed(database, number=1, *, state="ready", member_count=2):
+def seed(database, number=1, *, state="ready", member_count=2, version=None, revision="r1"):
     engine, tables, _ = database
     scope = CorpusScope(
-        library_name=f"library-{number}",
-        version=f"{number}.0",
+        library_name=f"library-{number}" if version is None else "python",
+        version=f"{number}.0" if version is None else version,
         corpus_id="corpus_" + f"{number:064x}",
         profile_id="profile_" + f"{number:064x}",
     )
@@ -82,7 +82,7 @@ def seed(database, number=1, *, state="ready", member_count=2):
             {
                 **scope.model_dump(),
                 "state": state,
-                "revision": "r1",
+                "revision": revision,
                 "manifest_hash": "a" * 64,
             },
         )
@@ -237,10 +237,10 @@ async def test_api_database_failure_is_503_and_engine_is_disposed(monkeypatch, f
     error = OperationalError("private SQL", {}, Exception("secret"))
     engine.connect.side_effect = error
     factory = Mock(return_value=engine, side_effect=error if failure == "construction" else None)
+    monkeypatch.setattr("app.main.create_database_engine", factory)
     monkeypatch.setattr("app.api.corpora.create_database_engine", factory)
     app = create_app(settings)
     async with app.router.lifespan_context(app):
-        factory.assert_not_called()
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/v1/corpora")
     assert response.status_code == 503
@@ -271,3 +271,51 @@ async def test_request_owned_engine_disposed_after_success(monkeypatch, database
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.get("/api/v1/corpora")).json() == [scope.model_dump()]
     engine.dispose.assert_called_once_with()
+
+
+@pytest.mark.anyio
+async def test_revisions_endpoint_distinguishes_clean_vs_legacy_and_prefers_newest(database):
+    legacy = seed(
+        database,
+        1,
+        version="3.13.18",
+        revision="python-3.13.18-asyncio-overview800-80-task700-70-v1",
+        member_count=2,
+    )
+    clean = seed(
+        database,
+        2,
+        version="3.13.18",
+        revision="python-3.13.18-asyncio-overview800-80-task700-70-clean-v2",
+        member_count=2,
+    )
+    partial_legacy = seed(
+        database,
+        3,
+        version="3.13.18",
+        revision="stage2-saved-asyncio-2026-10-30",
+        member_count=1,
+    )
+    app = create_app(Settings(_env_file=None))
+    app.dependency_overrides[get_corpus_catalog] = lambda: database[2]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        scopes_res = await client.get("/api/v1/corpora")
+        revs_res = await client.get("/api/v1/corpora/revisions")
+    assert scopes_res.status_code == 200
+    assert {item["corpus_id"] for item in scopes_res.json()} == {
+        legacy.corpus_id,
+        clean.corpus_id,
+        partial_legacy.corpus_id,
+    }
+    assert revs_res.status_code == 200
+    payload = revs_res.json()
+    assert [item["scope"]["corpus_id"] for item in payload] == [
+        clean.corpus_id,
+        legacy.corpus_id,
+        partial_legacy.corpus_id,
+    ]
+    assert payload[0]["clean_parser"] is True and payload[0]["preferred"] is True
+    assert payload[1]["clean_parser"] is False and payload[1]["preferred"] is False
+    assert payload[2]["clean_parser"] is False and payload[2]["preferred"] is False
+    assert payload[0]["document_count"] == 2 and payload[0]["chunk_count"] == 2
+    assert payload[2]["document_count"] == 1 and payload[2]["chunk_count"] == 1

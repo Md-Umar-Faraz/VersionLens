@@ -33,12 +33,7 @@ def retriever(result=None):
 def supported():
     return {
         "status": "answered",
-        "claims": [
-            {
-                "text": "Schedule a coroutine with asyncio.create_task.",
-                "supports": [{"evidence_id": "E1", "quote": CHUNK.content}],
-            }
-        ],
+        "claims": [{"quote": CHUNK.content, "evidence_ids": ["E1"]}],
         "unanswered": [],
     }
 

@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 
@@ -114,7 +114,7 @@ class OllamaProvider:
                             "format": request.schema,
                             "stream": False,
                             "think": False,
-                            "keep_alive": 0,
+                            "keep_alive": self.config.keep_alive,
                             "options": {
                                 "temperature": 0,
                                 "num_ctx": self.config.context_tokens,
@@ -153,3 +153,60 @@ class OllamaProvider:
             raise GenerationUnavailable("Unable to communicate with local Ollama") from error
         except (ValueError, TypeError, KeyError, RecursionError) as error:
             raise InvalidGeneration("Ollama returned malformed response data") from error
+
+
+async def check_ollama_readiness(
+    config: GenerationConfig,
+) -> tuple[Literal["ready", "model_missing", "unavailable"], bool]:
+    """Probe local Ollama reachability and configured model presence without loading weights."""
+    probe_timeout = min(config.timeout_seconds, 5)
+    try:
+        async with asyncio.timeout(probe_timeout):
+            async with aiohttp.ClientSession(
+                trust_env=False,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                auto_decompress=False,
+                headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+                timeout=aiohttp.ClientTimeout(
+                    total=probe_timeout,
+                    connect=min(probe_timeout, 2),
+                    sock_read=probe_timeout,
+                ),
+            ) as session:
+                async with session.request(
+                    "GET",
+                    config.base_url + "/api/tags",
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        return "unavailable", False
+                    if (
+                        response.content_type != "application/json"
+                        or response.headers.get("Content-Encoding", "identity") != "identity"
+                    ):
+                        return "unavailable", False
+                    body = bytearray()
+                    async for part in response.content.iter_chunked(8192):
+                        body.extend(part)
+                        if len(body) > config.response_bytes:
+                            return "unavailable", False
+                    parsed = strict_json(bytes(body))
+    except (TimeoutError, aiohttp.ClientError, ValueError, TypeError, RecursionError):
+        return "unavailable", False
+
+    if not isinstance(parsed, dict) or "error" in parsed:
+        return "unavailable", False
+    models = parsed.get("models")
+    if not isinstance(models, list):
+        return "unavailable", False
+    matches = [
+        item
+        for item in models
+        if isinstance(item, dict)
+        and item.get("name") == config.model
+        and isinstance(item.get("digest"), str)
+        and re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", item["digest"]) is not None
+    ]
+    if len(matches) == 1:
+        return "ready", True
+    return "model_missing", False

@@ -78,12 +78,22 @@ def test_ollama_requires_explicit_local_model_tag(model):
 
 
 def test_generation_settings_from_environment(monkeypatch):
+    defaults = Settings(_env_file=None).generation
+    assert (defaults.keep_alive, defaults.validation_retries, defaults.premise_guard) == (
+        120,
+        1,
+        True,
+    )
     monkeypatch.setenv("VERSIONLENS_GENERATION__TIMEOUT_SECONDS", "90")
     monkeypatch.setenv("VERSIONLENS_GENERATION__CONTEXT_TOKENS", "4096")
     monkeypatch.setenv("VERSIONLENS_GENERATION__BASE_URL", "http://[::1]:11434")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__VALIDATION_RETRIES", "2")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__PREMISE_GUARD", "false")
     settings = Settings(_env_file=None)
     assert settings.generation.timeout_seconds == 90
     assert settings.generation.base_url == "http://[::1]:11434"
+    assert settings.generation.validation_retries == 2
+    assert settings.generation.premise_guard is False
 
 
 @pytest.mark.parametrize(

@@ -8,10 +8,40 @@ from markdown_it import MarkdownIt
 from app.ingestion.errors import MalformedDocument
 from app.ingestion.models import DocumentBlock
 
+_HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_TEXT_CONTAINER_TAGS = {"p", "td", "th", "dt", "dd", "li"}
+_BLOCK_CHILD_TAGS = (
+    "p",
+    "pre",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "table",
+    "blockquote",
+    "div",
+    "section",
+    "article",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+)
+
+
+def _inline_text(node: Tag) -> str:
+    """Normalize raw HTML wrapping/entities while preserving inline code/identifier syntax."""
+    return " ".join(node.get_text().split())
+
 
 def parse_html(text: str, source_url: str) -> tuple[str | None, tuple[DocumentBlock, ...]]:
     soup = BeautifulSoup(text, "html.parser")
-    title = soup.title.get_text(" ", strip=True) if soup.title else None
+    raw_title = _inline_text(soup.title) if soup.title else ""
+    title = raw_title or None
     for node in soup.select(
         "head, title, script, style, nav, footer, aside, noscript, template, iframe"
     ):
@@ -19,6 +49,9 @@ def parse_html(text: str, source_url: str) -> tuple[str | None, tuple[DocumentBl
             node.decompose()
     for line_break in soup.select("pre br"):
         line_break.replace_with("\n")
+    for line_break in soup.select("br"):
+        if line_break.find_parent("pre") is None:
+            line_break.replace_with(" ")
     root = soup.find("main") or soup.find("article") or soup.body or soup
     blocks: list[DocumentBlock] = []
     # Iterative traversal avoids Python recursion failures on hostile/deeply nested HTML.
@@ -41,12 +74,12 @@ def parse_html(text: str, source_url: str) -> tuple[str | None, tuple[DocumentBl
             classes = code.get("class", [])
             language = next((name[9:] for name in classes if name.startswith("language-")), None)
             blocks.append(DocumentBlock("code", node.get_text(), url, language=language))
-        elif node.name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
-            content = node.get_text(" ", strip=True)
+        elif node.name in _HEADING_TAGS:
+            content = _inline_text(node)
             if content:
                 blocks.append(DocumentBlock("heading", content, url, level=int(node.name[1])))
-        elif node.name in {"p", "td", "th", "dt", "dd"} and not node.find("pre"):
-            content = node.get_text(" ", strip=True)
+        elif node.name in _TEXT_CONTAINER_TAGS and not node.find(_BLOCK_CHILD_TAGS):
+            content = _inline_text(node)
             if content:
                 blocks.append(DocumentBlock("text", content, url))
         else:

@@ -664,3 +664,54 @@ async def test_total_deadline_is_not_reset_for_redirects(policy, serve):
     with pytest.raises(FetchTimeout):
         await DocumentationFetcher(policy.model_copy(update={"total_timeout": 0.03})).fetch(URL)
     assert len(calls) <= 2
+
+
+def test_html_parser_preserves_identifiers_signatures_entities_and_code_blocks():
+    html = """<html><head><title>asyncio &mdash; Python  3.13</title></head><body><main>
+    <h1 id="tasks">Creating Tasks</h1>
+    <dl class="py function">
+      <dt class="sig" id="asyncio.create_task">
+        <span class="sig-prename">asyncio.</span><span
+        class="sig-name">create_task</span>(<em>coro</em>, *, <em>name=None</em>)
+      </dt>
+      <dd>
+        <p>Wrap the <em>coro</em> coroutine &amp; schedule <code>asyncio.TaskGroup()</code>.<br>
+        Returns a <code>Task</code> object.</p>
+        <pre><code class="language-python">async def main():
+    tg = asyncio.TaskGroup()
+    t = asyncio.create_task(work())
+</code></pre>
+      </dd>
+    </dl>
+    <ul><li>Use <code>gather()</code> for multiple &lt;tasks&gt;.</li></ul>
+    </main></body></html>"""
+    title, blocks = parse_html(html, URL)
+    assert title == "asyncio \u2014 Python 3.13"
+    assert [b.kind for b in blocks] == ["heading", "text", "text", "code", "text"]
+    assert blocks[0].source_url == URL + "#tasks"
+    assert blocks[1].text == "asyncio.create_task(coro, *, name=None)"
+    assert blocks[1].source_url == URL + "#asyncio.create_task"
+    assert (
+        blocks[2].text
+        == "Wrap the coro coroutine & schedule asyncio.TaskGroup(). Returns a Task object."
+    )
+    assert (
+        blocks[3].text
+        == "async def main():\n    tg = asyncio.TaskGroup()\n    t = asyncio.create_task(work())\n"
+    )
+    assert blocks[3].language == "python"
+    assert blocks[4].text == "Use gather() for multiple <tasks>."
+
+
+def test_html_parser_preserves_nested_paragraph_boundaries_inside_definitions():
+    html = """<main><dl><dt id="fn"><code>fn(a, b=1)</code></dt><dd>
+    <p>First paragraph sentence.</p>
+    <p>Second paragraph sentence.</p>
+    </dd></dl></main>"""
+    _, blocks = parse_html(html, URL)
+    assert [b.text for b in blocks] == [
+        "fn(a, b=1)",
+        "First paragraph sentence.",
+        "Second paragraph sentence.",
+    ]
+    assert blocks[0].source_url == URL + "#fn"

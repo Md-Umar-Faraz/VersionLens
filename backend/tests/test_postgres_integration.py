@@ -188,3 +188,165 @@ def test_real_migration_roundtrip_and_schema_consistency(database):
         assert set(inspect(connection).get_table_names()) == set(metadata.tables) | {
             "alembic_version"
         }
+
+
+def test_real_database_readiness_reflects_live_migration_state(database, monkeypatch):
+    from app.core.config import Settings
+    from app.database.health import check_database_readiness
+
+    engine, config = database
+
+    class NonClosingEngine:
+        def connect(self):
+            return engine.connect()
+
+        def dispose(self):
+            pass
+
+    monkeypatch.setattr(
+        "app.database.health.create_database_engine", lambda _settings: NonClosingEngine()
+    )
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql+psycopg://user:pw@127.0.0.1:5432/versionlens_test",
+    )
+    ready = check_database_readiness(settings)
+    assert ready.database_status == "ready"
+    assert ready.pgvector_status == "ready"
+    assert ready.pgvector_version is not None
+    assert ready.migrations_status == "ready"
+    assert ready.current_revision == "0002"
+    assert ready.expected_revision == "0002"
+
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0001")
+    outdated = check_database_readiness(settings)
+    assert outdated.database_status == "ready"
+    assert outdated.pgvector_status == "ready"
+    assert outdated.migrations_status == "outdated"
+    assert outdated.current_revision == "0001"
+    assert outdated.expected_revision == "0002"
+
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+
+
+def test_real_failed_publication_preserves_existing_ready_corpus(database):
+    from datetime import UTC, datetime
+
+    from app.database.catalog import PostgresCorpusCatalog
+    from app.ingestion import ChunkingConfig, DocumentChunker, DocumentMetadata
+    from app.ingestion.models import Documentation, DocumentBlock
+    from app.services.embeddings.models import digest
+
+    def make_doc_chunks(url: str, body: str):
+        doc = Documentation(
+            url,
+            url,
+            "Guide",
+            "text/markdown",
+            digest(body),
+            datetime(2026, 1, 1, tzinfo=UTC),
+            (DocumentBlock("text", body, url),),
+        )
+        return DocumentChunker(ChunkingConfig(max_chars=800, overlap_chars=80)).chunk(
+            doc, DocumentMetadata(library_name="example", version="1.0")
+        )
+
+    engine, _ = database
+    provider, repo = FakeProvider(), PostgresVectorRepository(engine)
+    service = IndexingService(provider, repo)
+    legacy_scope = service.index(make_doc_chunks("https://docs.example/a", "Legacy"), revision="v1")
+    assert legacy_scope is not None
+
+    # Failed validation (insufficient documents or missing URL) preserves legacy_scope intact.
+    with pytest.raises(ValueError, match="at least 2 documents"):
+        service.index(
+            make_doc_chunks("https://docs.example/a", "Clean A"),
+            revision="v2-clean",
+            expected_source_urls=["https://docs.example/a", "https://docs.example/b"],
+            min_documents=2,
+        )
+    with pytest.raises(ValueError, match="missing expected source URLs"):
+        service.index(
+            make_doc_chunks("https://docs.example/a", "Clean A"),
+            revision="v2-clean",
+            expected_source_urls=["https://docs.example/a", "https://docs.example/b"],
+            min_documents=1,
+        )
+    assert PostgresCorpusCatalog(engine).list_ready() == [legacy_scope]
+
+    # Additive clean publication alongside legacy_scope preserves both ready corpora.
+    clean_chunks = (
+        *make_doc_chunks("https://docs.example/a", "Clean A"),
+        *make_doc_chunks("https://docs.example/b", "Clean B"),
+    )
+    clean_scope = service.index(
+        clean_chunks,
+        revision="v2-clean",
+        expected_source_urls=["https://docs.example/a", "https://docs.example/b"],
+        min_documents=2,
+        min_chunks=2,
+    )
+    assert clean_scope is not None and clean_scope != legacy_scope
+    ready = PostgresCorpusCatalog(engine).list_ready()
+    assert set(ready) == {legacy_scope, clean_scope}
+
+
+def test_real_pgbouncer_mode_transaction_local_timeouts_and_reuse(database):
+    import os
+
+    from sqlalchemy import text
+
+    from app.core.config import Settings
+    from app.database.connection import create_database_engine
+
+    _schema_engine, _ = database
+    test_url = os.environ["VERSIONLENS_TEST_DATABASE_URL"]
+    settings = Settings(
+        _env_file=None,
+        database_url=test_url,
+        database_pgbouncer=True,
+        database_statement_timeout_ms=4321,
+        database_pool_size=1,
+        database_max_overflow=0,
+    )
+    pgb_engine = create_database_engine(settings)
+    try:
+        # 1. Implicit autobegin transaction via connect() + rollback()
+        with pgb_engine.connect() as conn:
+            assert conn.scalar(text("SHOW statement_timeout")) == "4321ms"
+            assert conn.scalar(text("SHOW lock_timeout")) == "4321ms"
+            conn.rollback()
+
+        # 2. Reused connection with explicit transaction via begin() + commit()
+        with pgb_engine.begin() as conn:
+            assert conn.scalar(text("SHOW statement_timeout")) == "4321ms"
+            assert conn.scalar(text("SHOW lock_timeout")) == "4321ms"
+
+        # 3. Verify SET LOCAL resets cleanly at transaction end and cannot leak
+        # when the underlying pooled DBAPI connection is reused outside begin().
+        raw_conn = pgb_engine.raw_connection()
+        try:
+            with raw_conn.cursor() as cur:
+                cur.execute("SHOW statement_timeout")
+                leaked_stmt = cur.fetchone()[0]
+                cur.execute("SHOW lock_timeout")
+                leaked_lock = cur.fetchone()[0]
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        assert leaked_stmt != "4321ms"
+        assert leaked_lock != "4321ms"
+
+        # 4. Sequential autobegin transactions on the same Connection + SQL error rollback.
+        with pgb_engine.connect() as conn:
+            assert conn.scalar(text("SHOW statement_timeout")) == "4321ms"
+            conn.commit()
+            assert conn.scalar(text("SHOW statement_timeout")) == "4321ms"
+            conn.rollback()
+            assert conn.scalar(text("SHOW lock_timeout")) == "4321ms"
+    finally:
+        pgb_engine.dispose()

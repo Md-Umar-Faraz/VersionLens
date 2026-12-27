@@ -328,3 +328,78 @@ def test_deterministic_retrieval_evaluation(database):
         "keyword": {"recall_at_2": 0.5, "mrr_at_2": 1.0, "wrong_version": 0},
         "hybrid": {"recall_at_2": 1.0, "mrr_at_2": 1.0, "wrong_version": 0},
     }
+
+
+def test_hybrid_cross_version_isolation_and_shared_cache(database):
+    engine, _ = database
+    repo = PostgresVectorRepository(engine)
+    provider = FakeProvider()
+    shared_text = "asyncio.create_task schedules a coroutine on the event loop."
+    v312_chunks = (
+        *make_chunks(shared_text, version="3.12.16"),
+        *make_chunks("Python 3.12.16 legacy timeout behavior.", version="3.12.16"),
+    )
+    v313_chunks = (
+        *make_chunks(shared_text, version="3.13.18"),
+        *make_chunks("Python 3.13.18 Queue.shutdown addition.", version="3.13.18"),
+    )
+    scope_312 = IndexingService(provider, repo).index(v312_chunks, revision="r-312")
+    scope_313 = IndexingService(provider, repo).index(v313_chunks, revision="r-313")
+
+    keyword = KeywordSearch(repo)
+    semantic = SemanticSearch(provider, repo)
+    hybrid = HybridSearch(semantic, keyword)
+
+    for version, scope, own_term, foreign_term in [
+        ("3.12.16", scope_312, "3.12.16", "3.13.18"),
+        ("3.13.18", scope_313, "3.13.18", "3.12.16"),
+    ]:
+        kh = keyword.search(own_term, scope, top_k=5)
+        sh = semantic.search("asyncio.create_task", scope, top_k=5)
+        hh = hybrid.search("asyncio.create_task", scope, top_k=5)
+        assert kh and all(h.chunk.version == version and h.scope == scope for h in kh)
+        assert sh and all(h.chunk.version == version and h.scope == scope for h in sh)
+        assert hh.scope == scope and hh.hits
+        assert all(h.chunk.version == version for h in hh.hits)
+        assert keyword.search(foreign_term, scope, top_k=5) == ()
+
+
+def test_natural_language_identifier_queries_improve_recall_without_leaking_scope(database):
+    engine, _ = database
+    repo = PostgresVectorRepository(engine)
+    provider = FakeProvider()
+    doc_313 = (
+        *make_chunks(
+            "asyncio.as_completed(aws) can be iterated as an asynchronous iterator.",
+            version="3.13.18",
+        ),
+        *make_chunks(
+            "asyncio.TaskGroup is an asynchronous context manager holding tasks.",
+            version="3.13.18",
+        ),
+    )
+    doc_312 = make_chunks(
+        "asyncio.as_completed(aws) returns a plain iterator.",
+        version="3.12.16",
+    )
+    scope_313 = IndexingService(provider, repo).index(doc_313, revision="nl-313")
+    scope_312 = IndexingService(provider, repo).index(doc_312, revision="nl-312")
+
+    kw = KeywordSearch(repo)
+    hits_313 = kw.search(
+        "How does asyncio.as_completed work with asynchronous iteration?", scope_313, top_k=5
+    )
+    assert len(hits_313) == 1
+    assert hits_313[0].chunk == doc_313[0]
+    assert hits_313[0].scope == scope_313
+
+    hits_tg = kw.search(
+        "What is asyncio.TaskGroup and when does it await tasks?", scope_313, top_k=5
+    )
+    assert len(hits_tg) == 1 and hits_tg[0].chunk == doc_313[1]
+
+    hits_312 = kw.search(
+        "How does asyncio.as_completed work with asynchronous iteration?", scope_312, top_k=5
+    )
+    assert len(hits_312) == 1 and hits_312[0].chunk == doc_312[0]
+    assert kw.search("How do I tune pgvector ef_search?", scope_313, top_k=5) == ()

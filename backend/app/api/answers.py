@@ -6,10 +6,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.api.dependencies import AnswerRuntime, get_answer_runtime
+from app.api.security import require_answer_access
 from app.database.contracts import CorpusNotFound, CorpusScope
 from app.retrieval.models import RetrievalError, validate_request
 from app.services.answers import AnswerResult
 from app.services.embeddings.errors import InputTooLong, ModelUnavailable
+from app.services.generation.diagnostics import log_generation_failure
 from app.services.generation.errors import (
     GenerationError,
     GenerationTimeout,
@@ -31,7 +33,11 @@ class AnswerRequest(BaseModel):
         return value
 
 
-@router.post("", response_model=AnswerResult)
+@router.post(
+    "",
+    response_model=AnswerResult,
+    dependencies=[Depends(require_answer_access)],
+)
 async def answer(
     request: AnswerRequest,
     runtime: Annotated[AnswerRuntime, Depends(get_answer_runtime)],
@@ -86,6 +92,7 @@ async def answer(
             },
         ) from error
     except GenerationError as error:
+        log_generation_failure(error)
         raise HTTPException(
             502,
             detail={

@@ -1,7 +1,9 @@
+import json
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
-from generation_support import SCOPE, FakeGenerator, retriever
+from generation_support import CHUNK, SCOPE, FakeGenerator, retriever
 from httpx import ASGITransport, AsyncClient
 
 from app.api.dependencies import AnswerRuntime
@@ -46,6 +48,15 @@ async def test_answer_route_and_openapi(application):
         data = response.json()
         assert data["scope"] == SCOPE.model_dump()
         assert data["citations"][0]["chunk"]["chunk_id"].startswith("chunk_")
+        assert data["claims"] == [
+            {
+                "text": CHUNK.content,
+                "supports": [
+                    {"evidence_id": data["citations"][0]["evidence_id"], "quote": CHUNK.content}
+                ],
+            }
+        ]
+        assert data["prompt_revision"] == "quote-first-v3"
         schema = (await client.get("/openapi.json")).json()
         assert "post" in schema["paths"]["/api/v1/answers"]
 
@@ -143,3 +154,144 @@ async def test_known_retrieval_causes_are_actionable_and_redacted(application, k
         )
     assert response.status_code == status and response.json()["detail"]["code"] == code
     assert "private diagnostic" not in response.text
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "schema",
+        "structural",
+        "citation",
+        "whitespace",
+        "unknown_id",
+        "legacy_text",
+        "provider",
+        "envelope",
+        "json",
+    ],
+)
+async def test_generation_diagnostics_are_safe_and_preserve_http(application, caplog, kind):
+    from generation_support import supported
+
+    from app.services.generation.models import GenerationResult
+
+    secret = "PRIVATE_INPUT_PASSWORD_DOCUMENT"
+    value = supported()
+    generator = FakeGenerator()
+    expected = "schema_validation"
+    if kind == "schema":
+        value.update(status="insufficient_evidence", unanswered=[secret])
+        generator = FakeGenerator(value)
+    elif kind == "structural":
+        value[secret] = secret
+        generator = FakeGenerator(value)
+    elif kind == "citation":
+        value["claims"][0]["quote"] = secret
+        generator = FakeGenerator(value)
+        expected = "answer_validation"
+    elif kind == "whitespace":
+        claim = value["claims"][0]
+        claim["quote"] = claim["quote"].replace(" ", "\t", 1)
+        generator = FakeGenerator(value)
+        expected = "answer_validation"
+    elif kind == "unknown_id":
+        value["claims"][0]["evidence_ids"] = ["E9"]
+        generator = FakeGenerator(value)
+        expected = "answer_validation"
+    elif kind == "legacy_text":
+        value["claims"][0]["text"] = secret
+        generator = FakeGenerator(value)
+    elif kind == "provider":
+        generator = FakeGenerator(error=RuntimeError(secret))
+        expected = "provider_execution"
+    elif kind == "envelope":
+        generator = FakeGenerator(
+            error=InvalidGeneration("Ollama returned an incomplete or unexpected completion")
+        )
+        expected = "response_envelope"
+    else:
+        generator.generate = AsyncMock(
+            return_value=GenerationResult(secret, "qwen3:4b", "a" * 64, 100, 50)
+        )
+        expected = "json_parsing"
+    application.state.answer_runtime.service = AnswerService(
+        retriever(), generator, GenerationConfig()
+    )
+    with caplog.at_level(logging.ERROR):
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/api/v1/answers", json={"question": secret, "scope": SCOPE.model_dump()}
+            )
+    assert response.status_code == 502
+    assert response.json() == {
+        "detail": {
+            "code": "generation_failed",
+            "message": "Local generation failed validation or execution",
+        }
+    }
+    records = [r for r in caplog.records if r.name.endswith("generation.diagnostics")]
+    assert len(records) == 1
+    diagnostic = json.loads(records[0].getMessage().split("diagnostic=", 1)[1])
+    assert diagnostic["failure_stage"] == expected
+    assert "claim_quote_mismatch" not in diagnostic
+    if kind == "citation":
+        assert diagnostic["quote_mismatch"]["category"] == "unclassified_source_mismatch"
+        assert diagnostic["quote_mismatch"]["classification_failed"] is False
+    elif kind == "whitespace":
+        assert diagnostic["quote_mismatch"]["whitespace_subtype"] == "space_to_tab"
+        assert "asyncio.create_task" not in caplog.text
+    else:
+        assert "quote_mismatch" not in diagnostic
+    assert records[0].exc_info is None
+    assert secret not in caplog.text
+    if kind in {"citation", "unknown_id"}:
+        expected_message = (
+            "Unknown evidence ID"
+            if kind == "unknown_id"
+            else "Quote is not an exact substring of referenced evidence content"
+        )
+        assert diagnostic["chain"][-1] == {
+            "exception_type": "ValueError",
+            "safe_message": expected_message,
+            "validation": [],
+        }
+        assert "E9" not in caplog.text
+        assert value["claims"][0]["quote"] not in caplog.text
+    if kind in {"structural", "legacy_text"}:
+        assert "extra_forbidden" in caplog.text
+    if kind == "schema":
+        assert "Answered results need claims; abstentions must have none" in caplog.text
+        assert diagnostic["chain"][-1]["exception_type"] == "ValidationError"
+
+
+async def test_diagnostic_handler_failure_preserves_original_exception(application, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.api.answers import AnswerRequest, answer
+    from app.services.generation import diagnostics
+
+    error = InvalidGeneration("private content")
+    application.state.answer_runtime.answer = AsyncMock(side_effect=error)
+
+    def broken_handler(*args, **kwargs):
+        raise ValueError("closed log stream")
+
+    monkeypatch.setattr(diagnostics.logger, "error", broken_handler)
+    with pytest.raises(HTTPException) as caught:
+        await answer(AnswerRequest(question="q", scope=SCOPE), application.state.answer_runtime)
+    assert caught.value.status_code == 502
+    assert caught.value.__cause__ is error
+
+
+async def test_diagnostics_ignore_suppressed_context_and_arbitrary_values(caplog):
+    from app.services.generation.diagnostics import log_generation_failure
+
+    error = InvalidGeneration("private prompt")
+    error.__context__ = json.JSONDecodeError("private message", "private document", 0)
+    error.__suppress_context__ = True
+    with caplog.at_level(logging.ERROR):
+        log_generation_failure(error)
+    assert "private" not in caplog.text
+    assert '"failure_stage": "unclassified"' in caplog.text

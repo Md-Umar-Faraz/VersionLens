@@ -175,19 +175,44 @@ def test_model_loading_uses_pinned_local_verified_safetensors_cpu(tmp_path, monk
     }
     monkeypatch.setattr(local, "version", versions.__getitem__)
     model = Mock(max_seq_length=256)
-    model.get_sentence_embedding_dimension.return_value = 384
+    model.get_embedding_dimension.return_value = 384
     constructor = Mock(return_value=model)
     monkeypatch.setitem(
         sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=constructor)
     )
     provider = SentenceTransformerProvider(tmp_path)
     assert provider._load_model() is provider._load_model()
+    model.get_embedding_dimension.assert_called_once()
+    model.get_sentence_embedding_dimension.assert_not_called()
     constructor.assert_called_once()
     options = constructor.call_args.kwargs
     assert options["device"] == "cpu" and options["trust_remote_code"] is False
     assert options["local_files_only"] is True and options["token"] is False
     assert options["revision"] == BASELINE.model_revision
     assert options["model_kwargs"] == {"use_safetensors": True}
+
+
+def test_model_loading_rejects_dimension_mismatch_without_deprecated_api(tmp_path, monkeypatch):
+    from app.services.embeddings import local
+
+    versions = {
+        "sentence-transformers": "6.2.0",
+        "transformers": "5.22.1",
+        "torch": "2.15.0",
+        "tokenizers": "0.23.3",
+    }
+    monkeypatch.setattr(local, "version", versions.__getitem__)
+    model = Mock(max_seq_length=256)
+    model.get_embedding_dimension.return_value = 768
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=Mock(return_value=model)),
+    )
+    with pytest.raises(ModelUnavailable, match="dimension does not match"):
+        SentenceTransformerProvider(tmp_path)._load_model()
+    model.get_embedding_dimension.assert_called_once()
+    model.get_sentence_embedding_dimension.assert_not_called()
 
 
 def test_missing_runtime_has_safe_error(tmp_path, monkeypatch):

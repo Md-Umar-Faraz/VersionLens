@@ -1,12 +1,24 @@
 """Transactional pgvector adapter with immutable membership and exact scoped search."""
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 from urllib.parse import urldefrag
 
-from sqlalchemy import Connection, Engine, Table, and_, func, literal_column, select, text, update
+from sqlalchemy import (
+    Connection,
+    Engine,
+    Table,
+    and_,
+    bindparam,
+    func,
+    literal_column,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -93,6 +105,123 @@ def keyword_statement(scope: CorpusScope, query: str, top_k: int) -> Any:
     )
 
 
+_KEYWORD_STOP_WORDS = frozenset(
+    "a an the and or but of to in on at for from with by as is are was were be been being "
+    "do does did have has had can could should would will may might how what when where why "
+    "which who if it its this that these those there you your about into".split()
+)
+
+
+def _is_version_token(token: str) -> bool:
+    return bool(re.fullmatch(r"\d+(?:\.\d+)+", token))
+
+
+def _is_technical_identifier(token: str) -> bool:
+    if _is_version_token(token):
+        return False
+    if "_" in token or ("." in token and any(ch.isalpha() for ch in token)):
+        return True
+    if any(ch.isupper() for ch in token[1:]):
+        return True
+    return len(token) >= 2 and token.isupper()
+
+
+def _extract_keyword_plan(query: str) -> tuple[str | None, tuple[str, str] | None]:
+    """Build focused AND and identifier-anchored tsquery fallback plans when strict AND misses."""
+    raw_tokens = re.findall(r"[A-Za-z0-9]+(?:[_.][A-Za-z0-9]+)*", query)
+    focused_terms: list[str] = []
+    identifiers: list[str] = []
+    context_terms: list[str] = []
+    seen_focused: set[str] = set()
+    seen_idents: set[str] = set()
+    seen_context: set[str] = set()
+
+    for token in raw_tokens:
+        lower = token.casefold()
+        if lower in _KEYWORD_STOP_WORDS:
+            continue
+        if "." in token and not _is_version_token(token):
+            parts = [p for p in token.split(".") if p]
+            part_has_ident = False
+            for part in parts:
+                part_lower = part.casefold()
+                if part_lower not in _KEYWORD_STOP_WORDS and part_lower not in seen_focused:
+                    focused_terms.append(part)
+                    seen_focused.add(part_lower)
+                if _is_technical_identifier(part):
+                    part_has_ident = True
+                    if part_lower not in seen_idents:
+                        identifiers.append(part_lower)
+                        seen_idents.add(part_lower)
+            if not part_has_ident and len(parts) > 1:
+                leaf = parts[-1].casefold()
+                if leaf not in _KEYWORD_STOP_WORDS and leaf not in seen_idents:
+                    identifiers.append(leaf)
+                    seen_idents.add(leaf)
+            if lower not in seen_idents:
+                identifiers.append(lower)
+                seen_idents.add(lower)
+        else:
+            if lower not in seen_focused:
+                focused_terms.append(token)
+                seen_focused.add(lower)
+            if _is_technical_identifier(token) and lower not in seen_idents:
+                identifiers.append(lower)
+                seen_idents.add(lower)
+
+        for sub in re.findall(r"[a-z0-9]+(?:\.[a-z0-9]+)*", lower):
+            if sub not in _KEYWORD_STOP_WORDS and sub not in seen_context:
+                context_terms.append(sub)
+                seen_context.add(sub)
+        for sub in re.findall(r"[a-z0-9]+", lower):
+            if sub not in _KEYWORD_STOP_WORDS and sub not in seen_context:
+                context_terms.append(sub)
+                seen_context.add(sub)
+
+    focused_query = " ".join(focused_terms) if focused_terms else None
+    if focused_query == " ".join(raw_tokens):
+        focused_query = None
+
+    anchor_pair: tuple[str, str] | None = None
+    if identifiers:
+        anchor_groups: list[str] = []
+        for ident in identifiers:
+            subs = [s for s in re.findall(r"[a-z0-9]+(?:\.[a-z0-9]+)*", ident) if s]
+            if subs:
+                anchor_groups.append(subs[0] if len(subs) == 1 else "(" + " & ".join(subs) + ")")
+        if anchor_groups:
+            anchor_expr = " | ".join(anchor_groups)
+            rank_terms = list(
+                dict.fromkeys([*context_terms, *re.findall(r"[a-z0-9]+", " ".join(identifiers))])
+            )
+            rank_expr = " | ".join(rank_terms) if rank_terms else anchor_expr
+            anchor_pair = (anchor_expr, rank_expr)
+    return focused_query, anchor_pair
+
+
+def anchored_keyword_statement(
+    scope: CorpusScope, anchor_expr: str, rank_expr: str, top_k: int
+) -> Any:
+    anchor_q = func.to_tsquery(
+        literal_column("'pg_catalog.simple'::regconfig"), bindparam("anchor_q", anchor_expr)
+    )
+    rank_q = func.to_tsquery(
+        literal_column("'pg_catalog.simple'::regconfig"), bindparam("rank_q", rank_expr)
+    )
+    rank = func.ts_rank_cd(chunks.c.search_vector, rank_q)
+    return (
+        select(chunks.c.payload, rank.label("score"))
+        .select_from(
+            corpora.join(members, corpora.c.corpus_id == members.c.corpus_id).join(
+                chunks, chunks.c.chunk_id == members.c.chunk_id
+            )
+        )
+        .where(_scope_filter(scope), chunks.c.search_vector.op("@@")(anchor_q))
+        .order_by(rank.desc(), chunks.c.chunk_id)
+        .limit(top_k)
+    )
+
+
 class PostgresVectorRepository:
     def __init__(self, engine: Engine):
         if engine.dialect.name != "postgresql":
@@ -110,7 +239,31 @@ class PostgresVectorRepository:
                     is None
                 ):
                     raise CorpusNotFound("No ready corpus exists for the exact requested scope")
-                rows = connection.execute(keyword_statement(scope, query, top_k)).mappings()
+                rows = list(connection.execute(keyword_statement(scope, query, top_k)).mappings())
+                if not rows:
+                    focused_query, anchor_pair = _extract_keyword_plan(query)
+                    if focused_query is not None:
+                        rows = list(
+                            connection.execute(
+                                keyword_statement(scope, focused_query, top_k)
+                            ).mappings()
+                        )
+                    if len(rows) < min(top_k, 3) and anchor_pair is not None:
+                        anchor_expr, rank_expr = anchor_pair
+                        seen_ids = {row["payload"]["chunk_id"] for row in rows}
+                        extra = (
+                            connection.execute(
+                                anchored_keyword_statement(scope, anchor_expr, rank_expr, top_k)
+                            )
+                            .mappings()
+                            .all()
+                        )
+                        for row in extra:
+                            if row["payload"]["chunk_id"] not in seen_ids:
+                                rows.append(row)
+                                seen_ids.add(row["payload"]["chunk_id"])
+                                if len(rows) >= top_k:
+                                    break
                 hits = []
                 for row in rows:
                     payload = dict(row["payload"])
@@ -247,6 +400,47 @@ class PostgresVectorRepository:
                             document_id=chunk.document_id,
                             content_hash=chunk.content_hash,
                         )
+                    )
+                verified_count = connection.execute(
+                    select(func.count())
+                    .select_from(
+                        members.join(
+                            chunks,
+                            and_(
+                                members.c.chunk_id == chunks.c.chunk_id,
+                                members.c.document_id == chunks.c.document_id,
+                                members.c.library_name == chunks.c.library_name,
+                                members.c.version == chunks.c.version,
+                                members.c.content_hash == chunks.c.content_hash,
+                            ),
+                        )
+                        .join(
+                            documents,
+                            and_(
+                                chunks.c.document_id == documents.c.document_id,
+                                chunks.c.library_name == documents.c.library_name,
+                                chunks.c.version == documents.c.version,
+                            ),
+                        )
+                        .join(
+                            cache,
+                            and_(
+                                members.c.profile_id == cache.c.profile_id,
+                                members.c.content_hash == cache.c.content_hash,
+                            ),
+                        )
+                    )
+                    .where(
+                        members.c.corpus_id == plan.scope.corpus_id,
+                        members.c.library_name == plan.scope.library_name,
+                        members.c.version == plan.scope.version,
+                        members.c.profile_id == plan.scope.profile_id,
+                        cache.c.dimension == plan.profile.dimension,
+                    )
+                ).scalar_one()
+                if verified_count != len(plan.chunks):
+                    raise StorageError(
+                        "Publication integrity check failed; transaction rolled back"
                     )
                 connection.execute(
                     update(corpora)

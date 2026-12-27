@@ -194,3 +194,34 @@ def test_offline_html_to_chunks_to_index_to_search_preserves_code_and_metadata()
     hit = SemanticSearch(provider, repo).search("async tasks", scope)[0]
     assert hit.chunk == chunks[0] and hit.chunk.source_url == url + "#tasks"
     assert any(p.kind == "code" and p.text == "await run()\n" for p in hit.chunk.parts)
+
+
+def test_publication_validation_checks_counts_urls_dimensions_and_records_report():
+    from app.services.indexing import validate_publication
+
+    provider, repo = FakeProvider(), MemoryRepository()
+    chunks = (*make_chunks("async tasks"),)
+    service = IndexingService(provider, repo)
+    scope = service.index(
+        chunks,
+        revision="r-valid",
+        expected_source_urls=["https://docs.example/guide"],
+        min_documents=1,
+        min_chunks=1,
+    )
+    assert scope is not None and service.last_report is not None
+    assert service.last_report.document_count == 1
+    assert service.last_report.chunk_count == 1
+    assert service.last_report.embedding_dimension == PROFILE.dimension
+    assert service.last_report.source_urls == ("https://docs.example/guide",)
+
+    plan = prepare_plan(chunks, PROFILE, "r-check")
+    vectors = {chunks[0].content_hash: provider.embed([chunks[0].content])[0]}
+    with pytest.raises(ValueError, match="at least 2 documents"):
+        validate_publication(plan, vectors, min_documents=2)
+    with pytest.raises(ValueError, match="at least 2 chunks"):
+        validate_publication(plan, vectors, min_chunks=2)
+    with pytest.raises(ValueError, match="missing expected source URLs"):
+        validate_publication(plan, vectors, expected_source_urls=["https://docs.example/missing"])
+    with pytest.raises(EmbeddingError, match="incomplete"):
+        validate_publication(plan, {})

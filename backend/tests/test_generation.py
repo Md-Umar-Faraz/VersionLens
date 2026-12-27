@@ -12,7 +12,7 @@ from app.services.generation.errors import (
     InvalidGeneration,
     PromptTooLarge,
 )
-from app.services.generation.models import GenerationConfig, compact_json
+from app.services.generation.models import GenerationConfig, compact_json, generated_answer_schema
 from app.services.generation.ollama import OllamaProvider
 
 pytestmark = pytest.mark.anyio
@@ -93,7 +93,8 @@ async def test_bounded_local_nonstreaming_generation(monkeypatch):
     session = install(monkeypatch, responses())
     provider = OllamaProvider(GenerationConfig())
     assert not session.calls
-    result = await provider.generate(build_prompt("q", SCOPE, []))
+    request = build_prompt("q", SCOPE, [])
+    result = await provider.generate(request)
     assert result.model == "qwen3:4b" and result.model_digest == "a" * 64
     assert result.prompt_tokens == 500
     assert [call[1] for call in session.calls] == [
@@ -105,9 +106,14 @@ async def test_bounded_local_nonstreaming_generation(monkeypatch):
     assert session.options["trust_env"] is False and session.options["auto_decompress"] is False
     assert isinstance(session.options["cookie_jar"], aiohttp.DummyCookieJar)
     payload = session.calls[-1][2]["json"]
+    assert payload["model"] == "qwen3:4b"
+    assert session.calls[1][2]["json"] == {"model": "qwen3:4b"}
     assert payload["stream"] is False and payload["think"] is False and payload["keep_alive"] == 0
     assert payload["options"] == {"temperature": 0, "num_ctx": 4096, "num_predict": 768}
-    assert "tools" not in payload and payload["format"]["additionalProperties"] is False
+    assert "tools" not in payload
+    assert payload["format"] is request.schema
+    assert payload["format"] == generated_answer_schema()
+    assert all(branch["additionalProperties"] is False for branch in payload["format"]["anyOf"])
 
 
 @pytest.mark.parametrize(
@@ -182,9 +188,15 @@ async def test_remote_or_noncompletion_models_rejected(monkeypatch, info):
 async def test_invalid_completion_rejected(monkeypatch, updates):
     values = responses()
     values[-1] = Response(deepcopy(completion()) | updates)
-    install(monkeypatch, values)
-    with pytest.raises(InvalidGeneration):
+    session = install(monkeypatch, values)
+    message = (
+        "Ollama returned invalid token usage or exceeded context"
+        if "prompt_eval_count" in updates or "eval_count" in updates
+        else "Ollama returned an incomplete or unexpected completion"
+    )
+    with pytest.raises(InvalidGeneration, match=message):
         await OllamaProvider(GenerationConfig()).generate(build_prompt("q", SCOPE, []))
+    assert len(session.calls) == 3
 
 
 async def test_chunked_oversized_response_fails(monkeypatch):
@@ -220,3 +232,10 @@ async def test_total_deadline_covers_metadata_and_generation(monkeypatch):
             build_prompt("q", SCOPE, [])
         )
     assert len(session.calls) == 2  # Chat never starts after the shared deadline expires.
+
+
+async def test_configured_keep_alive_is_forwarded_to_ollama(monkeypatch):
+    session = install(monkeypatch, responses())
+    provider = OllamaProvider(GenerationConfig(keep_alive=120))
+    await provider.generate(build_prompt("q", SCOPE, []))
+    assert session.calls[-1][2]["json"]["keep_alive"] == 120

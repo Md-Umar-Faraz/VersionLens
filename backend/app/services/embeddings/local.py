@@ -101,7 +101,7 @@ class SentenceTransformerProvider:
                     device="cpu",
                     model_kwargs={"use_safetensors": True},
                 )
-                if model.get_sentence_embedding_dimension() != self.profile.dimension:
+                if model.get_embedding_dimension() != self.profile.dimension:
                     raise ModelUnavailable("Local model dimension does not match the profile")
                 if model.max_seq_length != self.profile.max_tokens:
                     raise ModelUnavailable("Local model token limit does not match the profile")

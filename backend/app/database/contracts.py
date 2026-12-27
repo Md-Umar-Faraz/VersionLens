@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from typing import Protocol
 from urllib.parse import urldefrag, urlsplit
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.ingestion.chunk_models import ChunkPart, DocumentChunk, DocumentMetadata
 from app.services.embeddings.models import EmbeddingProfile, Vector, digest
@@ -28,6 +28,17 @@ class CorpusNotFound(StorageError):
 class CorpusScope(DocumentMetadata):
     corpus_id: str = Field(pattern=r"^corpus_[0-9a-f]{64}$")
     profile_id: str = Field(pattern=r"^profile_[0-9a-f]{64}$")
+
+
+class CorpusRevision(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    scope: CorpusScope
+    revision: str = Field(min_length=1, max_length=200)
+    document_count: int = Field(ge=1)
+    chunk_count: int = Field(ge=1)
+    clean_parser: bool
+    preferred: bool
 
 
 @dataclass(frozen=True)

@@ -14,23 +14,36 @@ from app.retrieval import HybridSearch, KeywordSearch, SemanticSearch
 from app.services.answers import AnswerResult, AnswerService
 from app.services.embeddings.local import SentenceTransformerProvider
 from app.services.generation.errors import AnswerBusy, GenerationUnavailable
-from app.services.generation.ollama import OllamaProvider
+from app.services.generation.factory import build_generation_provider
 
 
 class AnswerRuntime:
     """One request at a time, including work continuing after caller cancellation."""
 
-    def __init__(self, settings: Settings, factory: Callable[[], AnswerService] | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        factory: Callable[[], AnswerService] | None = None,
+        engine: Engine | None = None,
+    ):
         self.settings = settings
         self.factory = factory or self._build
         self.service: AnswerService | None = None
-        self.engine: Engine | None = None
+        self.engine: Engine | None = engine
+        self._owns_engine: bool = engine is None
         self.active: asyncio.Task[AnswerResult] | None = None
 
+    def attach_engine(self, engine: Engine) -> None:
+        if self.engine is None:
+            self.engine = engine
+            self._owns_engine = False
+
     def _build(self) -> AnswerService:
-        if self.settings.database_url is None:
-            raise GenerationUnavailable("Configure the database before requesting answers")
-        self.engine = create_database_engine(self.settings)
+        if self.engine is None:
+            if self.settings.database_url is None:
+                raise GenerationUnavailable("Configure the database before requesting answers")
+            self.engine = create_database_engine(self.settings)
+            self._owns_engine = True
         repository = PostgresVectorRepository(self.engine)
         embeddings = SentenceTransformerProvider(
             self.settings.embedding_cache_dir,
@@ -39,7 +52,10 @@ class AnswerRuntime:
         retrieval = HybridSearch(SemanticSearch(embeddings, repository), KeywordSearch(repository))
         return AnswerService(
             retrieval,
-            OllamaProvider(self.settings.generation),
+            build_generation_provider(
+                self.settings.generation,
+                self.settings.openrouter_api_key,
+            ),
             self.settings.generation,
         )
 
@@ -63,7 +79,7 @@ class AnswerRuntime:
     async def close(self) -> None:
         if self.active is not None:
             await asyncio.gather(self.active, return_exceptions=True)
-        if self.engine is not None:
+        if self.engine is not None and self._owns_engine:
             await asyncio.to_thread(self.engine.dispose)
 
 
