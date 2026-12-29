@@ -228,7 +228,7 @@ async def test_generation_diagnostics_are_safe_and_preserve_http(application, ca
     assert response.json() == {
         "detail": {
             "code": "generation_failed",
-            "message": "Local generation failed validation or execution",
+            "message": "Answer generation failed validation or execution",
         }
     }
     records = [r for r in caplog.records if r.name.endswith("generation.diagnostics")]
@@ -295,3 +295,61 @@ async def test_diagnostics_ignore_suppressed_context_and_arbitrary_values(caplog
         log_generation_failure(error)
     assert "private" not in caplog.text
     assert '"failure_stage": "unclassified"' in caplog.text
+
+
+async def test_question_max_length_4000_and_production_single_attempt(monkeypatch):
+    from app.api.dependencies import AnswerRuntime
+    from app.core.config import Settings
+    from app.services.answers import AnswerService
+    from app.services.generation.models import GenerationResult
+
+    calls = 0
+
+    class CountingInvalidGenerator(FakeGenerator):
+        async def generate(self, request):
+            nonlocal calls
+            calls += 1
+            return GenerationResult(
+                json.dumps(
+                    {
+                        "status": "answered",
+                        "claims": [{"quote": "not in source", "evidence_ids": ["E1"]}],
+                        "unanswered": [],
+                    }
+                ),
+                "nvidia/nemotron-3-nano-30b-a3b:free",
+                "a" * 64,
+                50,
+                20,
+            )
+
+    monkeypatch.setenv("VERSIONLENS_ENVIRONMENT", "production")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__PROVIDER", "openrouter")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__MODEL", "openrouter/free")
+    settings = Settings(_env_file=None)
+    assert settings.generation.validation_retries == 0
+    assert settings.generation.timeout_seconds == 50
+
+    wide_budget_gen = settings.generation.model_copy(update={"context_tokens": 8192})
+    app = create_app(settings)
+    app.state.answer_runtime = AnswerRuntime(
+        settings,
+        lambda: AnswerService(retriever(), CountingInvalidGenerator(), wide_budget_gen),
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 4000 chars accepted and performs strictly 1 provider call even when validation fails.
+        resp_4000 = await client.post(
+            "/api/v1/answers",
+            json={"question": "q" * 4000, "scope": SCOPE.model_dump()},
+        )
+        assert resp_4000.status_code == 502
+        assert calls == 1
+
+        # 4001 chars rejected before generation.
+        resp_4001 = await client.post(
+            "/api/v1/answers",
+            json={"question": "q" * 4001, "scope": SCOPE.model_dump()},
+        )
+        assert resp_4001.status_code == 422
+        assert calls == 1

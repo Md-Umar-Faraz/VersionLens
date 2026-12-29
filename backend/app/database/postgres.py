@@ -105,6 +105,8 @@ def keyword_statement(scope: CorpusScope, query: str, top_k: int) -> Any:
     )
 
 
+_MAX_KEYWORD_TERMS = 32
+
 _KEYWORD_STOP_WORDS = frozenset(
     "a an the and or but of to in on at for from with by as is are was were be been being "
     "do does did have has had can could should would will may might how what when where why "
@@ -178,6 +180,8 @@ def _extract_keyword_plan(query: str) -> tuple[str | None, tuple[str, str] | Non
                 context_terms.append(sub)
                 seen_context.add(sub)
 
+    focused_terms = focused_terms[:_MAX_KEYWORD_TERMS]
+    identifiers = identifiers[:_MAX_KEYWORD_TERMS]
     focused_query = " ".join(focused_terms) if focused_terms else None
     if focused_query == " ".join(raw_tokens):
         focused_query = None
@@ -189,11 +193,13 @@ def _extract_keyword_plan(query: str) -> tuple[str | None, tuple[str, str] | Non
             subs = [s for s in re.findall(r"[a-z0-9]+(?:\.[a-z0-9]+)*", ident) if s]
             if subs:
                 anchor_groups.append(subs[0] if len(subs) == 1 else "(" + " & ".join(subs) + ")")
+            if len(anchor_groups) >= _MAX_KEYWORD_TERMS:
+                break
         if anchor_groups:
             anchor_expr = " | ".join(anchor_groups)
             rank_terms = list(
                 dict.fromkeys([*context_terms, *re.findall(r"[a-z0-9]+", " ".join(identifiers))])
-            )
+            )[:_MAX_KEYWORD_TERMS]
             rank_expr = " | ".join(rank_terms) if rank_terms else anchor_expr
             anchor_pair = (anchor_expr, rank_expr)
     return focused_query, anchor_pair

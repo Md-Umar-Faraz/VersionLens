@@ -1,6 +1,7 @@
 """Process liveness and explicit dependency readiness endpoints."""
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal
 
@@ -67,6 +68,46 @@ class ReadinessResponse(BaseModel):
 
 
 ReadinessProbe = Callable[[Settings], Awaitable[ReadinessResponse]]
+
+_READINESS_CACHE_TTL_SECONDS = 5.0
+
+
+class ReadinessCache:
+    """Short-TTL readiness cache with lock coalescing to prevent duplicate DB probes."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = _READINESS_CACHE_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._lock = asyncio.Lock()
+        self._cached_at: float | None = None
+        self._cached_payload: ReadinessResponse | None = None
+
+    async def get_or_refresh(
+        self, fetcher: Callable[[], Awaitable[ReadinessResponse]]
+    ) -> ReadinessResponse:
+        now = self._clock()
+        if (
+            self._cached_payload is not None
+            and self._cached_at is not None
+            and (now - self._cached_at) < self.ttl_seconds
+        ):
+            return self._cached_payload
+        async with self._lock:
+            now = self._clock()
+            if (
+                self._cached_payload is not None
+                and self._cached_at is not None
+                and (now - self._cached_at) < self.ttl_seconds
+            ):
+                return self._cached_payload
+            payload = await fetcher()
+            self._cached_payload = payload
+            self._cached_at = self._clock()
+            return payload
 
 
 async def probe_readiness(
@@ -171,8 +212,20 @@ async def readiness(
     """Verify PostgreSQL, pgvector, Alembic migrations, and separate Ollama availability."""
     settings: Settings = request.app.state.catalog_settings
     shared_engine: Engine | None = getattr(request.app.state, "db_engine", None)
-    if probe is probe_readiness and shared_engine is not None:
-        payload = await probe_readiness(settings, engine=shared_engine)
+    if probe is probe_readiness:
+        cache: ReadinessCache | None = getattr(request.app.state, "readiness_cache", None)
+        if cache is None:
+            cache = ReadinessCache()
+            request.app.state.readiness_cache = cache
+
+        async def _run_probe() -> ReadinessResponse:
+            return (
+                await probe_readiness(settings, engine=shared_engine)
+                if shared_engine is not None
+                else await probe_readiness(settings)
+            )
+
+        payload = await cache.get_or_refresh(_run_probe)
     else:
         payload = await probe(settings)
     mandatory_ready = (

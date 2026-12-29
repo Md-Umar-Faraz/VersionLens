@@ -75,7 +75,7 @@ class GenerationConfig(BaseModel):
     context_tokens: int = Field(default=4096, ge=2048, le=8192)
     output_tokens: int = Field(default=768, ge=128, le=2048)
     template_reserve: int = Field(default=512, ge=512, le=2048)
-    timeout_seconds: int = Field(default=120, ge=1, le=300)
+    timeout_seconds: int = Field(default=50, ge=1, le=300)
     response_bytes: int = Field(default=262144, ge=1024, le=1048576)
     keep_alive: int = Field(default=0, ge=0, le=600)
     validation_retries: int = Field(default=0, ge=0, le=2)

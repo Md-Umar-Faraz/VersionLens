@@ -1,3 +1,7 @@
+export const LIVENESS_TIMEOUT_MS = 5_000
+export const CATALOG_TIMEOUT_MS = 90_000
+export const ANSWER_TIMEOUT_MS = 120_000
+
 export interface LivenessResponse {
   status: 'ok'
   service: 'versionlens-api'
@@ -15,14 +19,33 @@ function isLivenessResponse(value: unknown): value is LivenessResponse {
 }
 
 export async function getLiveness(signal: AbortSignal): Promise<LivenessResponse> {
-  const response = await fetch('/api/v1/health/live', {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
-    cache: 'no-store',
-  })
+  const timeoutSignal = AbortSignal.timeout(LIVENESS_TIMEOUT_MS)
+  let response: Response
+  try {
+    response = await fetch('/api/v1/health/live', {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.any([signal, timeoutSignal]),
+      cache: 'no-store',
+    })
+  } catch (error) {
+    if (signal.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw new ApiError('Health check timed out while waiting for the API.', null, 'request_timeout')
+    }
+    throw error
+  }
   if (!response.ok) throw new Error(`API returned HTTP ${response.status}.`)
 
-  const payload: unknown = await response.json()
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch (error) {
+    if (signal.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw new ApiError('Health check timed out while reading the response.', null, 'request_timeout')
+    }
+    throw error
+  }
   if (!isLivenessResponse(payload)) throw new Error('API returned an unexpected response.')
   return payload
 }
@@ -247,7 +270,14 @@ function httpError(status: number, payload: unknown): ApiError {
   return new ApiError(`API returned HTTP ${status}.`, status, 'http_error')
 }
 
-async function requestJson(path: string, signal: AbortSignal, body?: AnswerRequest): Promise<unknown> {
+async function requestJson(
+  path: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  body?: AnswerRequest,
+): Promise<unknown> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const combinedSignal = AbortSignal.any([signal, timeoutSignal])
   let response: Response
   try {
     response = await fetch(path, {
@@ -256,11 +286,14 @@ async function requestJson(path: string, signal: AbortSignal, body?: AnswerReque
         ? { Accept: 'application/json', 'Content-Type': 'application/json' }
         : { Accept: 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
-      signal,
+      signal: combinedSignal,
       cache: 'no-store',
     })
   } catch (error) {
     if (signal.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw new ApiError('Request timed out while waiting for the server. Please try again.', null, 'request_timeout')
+    }
     throw new ApiError('Could not reach the API. Check the backend connection.', null, 'network_error')
   }
   let payload: unknown
@@ -268,6 +301,9 @@ async function requestJson(path: string, signal: AbortSignal, body?: AnswerReque
     payload = await response.json()
   } catch (error) {
     if (signal.aborted) throw error
+    if (timeoutSignal.aborted) {
+      throw new ApiError('Request timed out while reading the server response. Please try again.', null, 'request_timeout')
+    }
     throw new ApiError(`API returned unreadable JSON (HTTP ${response.status}).`, response.status, 'invalid_response')
   }
   if (!response.ok) throw httpError(response.status, payload)
@@ -278,7 +314,7 @@ async function requestJson(path: string, signal: AbortSignal, body?: AnswerReque
 }
 
 export async function getCorpora(signal: AbortSignal): Promise<CorpusScope[]> {
-  const payload = await requestJson('/api/v1/corpora', signal)
+  const payload = await requestJson('/api/v1/corpora', signal, CATALOG_TIMEOUT_MS)
   if (!isList(payload, isScope) || new Set(payload.map(scopeKey)).size !== payload.length) {
     throw new ApiError('API returned an invalid corpus catalog.', 200, 'invalid_response')
   }
@@ -297,7 +333,7 @@ function isRevision(value: unknown): value is CorpusRevision {
 
 export async function getCorpusRevisions(signal: AbortSignal): Promise<CorpusRevision[]> {
   try {
-    const payload = await requestJson('/api/v1/corpora/revisions', signal)
+    const payload = await requestJson('/api/v1/corpora/revisions', signal, CATALOG_TIMEOUT_MS)
     if (
       !isList(payload, isRevision) ||
       new Set(payload.map((entry) => scopeKey(entry.scope))).size !== payload.length
@@ -324,7 +360,7 @@ export async function getCorpusRevisions(signal: AbortSignal): Promise<CorpusRev
 }
 
 export async function postAnswer(request: AnswerRequest, signal: AbortSignal): Promise<AnswerResult> {
-  const payload = await requestJson('/api/v1/answers', signal, request)
+  const payload = await requestJson('/api/v1/answers', signal, ANSWER_TIMEOUT_MS, request)
   if (!isAnswerResult(payload) || scopeKey(payload.scope) !== scopeKey(request.scope)) {
     throw new ApiError('API returned an invalid answer or mismatched evidence scope.', 200, 'invalid_response')
   }

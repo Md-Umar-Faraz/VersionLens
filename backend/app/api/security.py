@@ -27,7 +27,13 @@ _SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"referrer-policy", b"no-referrer"),
 )
 _NO_STORE_HEADER: tuple[bytes, bytes] = (b"cache-control", b"no-store")
+_API_CSP_HEADER: tuple[bytes, bytes] = (
+    b"content-security-policy",
+    b"default-src 'none'; frame-ancestors 'none'",
+)
 _MAX_TRACKED_CLIENTS = 4096
+_ANSWERS_MAX_BODY_BYTES = 128 * 1024
+_DEFAULT_MAX_BODY_BYTES = 16 * 1024
 
 ASGIReceive = Callable[[], Awaitable[MutableMapping[str, Any]]]
 ASGISend = Callable[[MutableMapping[str, Any]], Awaitable[None]]
@@ -340,7 +346,13 @@ class SecurityHeadersMiddleware:
             return
 
         path = str(scope.get("path", ""))
+        method = str(scope.get("method", "GET")).upper()
         is_api = path.startswith("/api/") or path == "/api"
+        max_body_bytes = (
+            _ANSWERS_MAX_BODY_BYTES
+            if method == "POST" and path.rstrip("/") == "/api/v1/answers"
+            else _DEFAULT_MAX_BODY_BYTES
+        )
         response_started = False
 
         def _append_headers(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
@@ -348,9 +360,88 @@ class SecurityHeadersMiddleware:
             for name, value in _SECURITY_HEADERS:
                 if name not in existing:
                     headers.append((name, value))
-            if is_api and _NO_STORE_HEADER[0] not in existing:
-                headers.append(_NO_STORE_HEADER)
+            if is_api:
+                if _NO_STORE_HEADER[0] not in existing:
+                    headers.append(_NO_STORE_HEADER)
+                if _API_CSP_HEADER[0] not in existing:
+                    headers.append(_API_CSP_HEADER)
             return headers
+
+        async def _send_json_error(status: int, code: str, message: str) -> None:
+            body = json.dumps({"detail": {"code": code, "message": message}}).encode("utf-8")
+            headers = _append_headers(
+                [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ]
+            )
+            await send({"type": "http.response.start", "status": status, "headers": headers})
+            await send({"type": "http.response.body", "body": body})
+
+        raw_req_headers = scope.get("headers", [])
+        content_lengths: list[int] = []
+        has_transfer_encoding = False
+        for raw_name, raw_value in raw_req_headers:
+            header_name = bytes(raw_name).lower()
+            if header_name == b"content-length":
+                text_val = bytes(raw_value).decode("latin-1").strip()
+                if not text_val or not text_val.isascii() or not text_val.isdecimal():
+                    await _send_json_error(
+                        400, "invalid_content_length", "Invalid Content-Length header"
+                    )
+                    return
+                content_lengths.append(int(text_val))
+            elif header_name == b"transfer-encoding":
+                has_transfer_encoding = True
+
+        if len(set(content_lengths)) > 1:
+            await _send_json_error(
+                400, "invalid_content_length", "Conflicting Content-Length headers"
+            )
+            return
+        if content_lengths and content_lengths[0] > max_body_bytes:
+            await _send_json_error(
+                413,
+                "payload_too_large",
+                "Request body exceeds maximum allowed size",
+            )
+            return
+
+        effective_receive = receive
+        may_have_body = (
+            method not in {"GET", "HEAD", "OPTIONS"}
+            or bool(content_lengths and content_lengths[0] > 0)
+            or has_transfer_encoding
+        )
+        if may_have_body:
+            buffered: list[MutableMapping[str, Any]] = []
+            total_bytes = 0
+            while True:
+                message = await receive()
+                buffered.append(message)
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    break
+                if msg_type == "http.request":
+                    chunk = message.get("body", b"")
+                    total_bytes += len(chunk)
+                    if total_bytes > max_body_bytes:
+                        buffered.clear()
+                        await _send_json_error(
+                            413,
+                            "payload_too_large",
+                            "Request body exceeds maximum allowed size",
+                        )
+                        return
+                    if not message.get("more_body", False):
+                        break
+
+            async def _replay_receive() -> MutableMapping[str, Any]:
+                if buffered:
+                    return buffered.pop(0)
+                return await receive()
+
+            effective_receive = _replay_receive
 
         async def send_with_headers(message: MutableMapping[str, Any]) -> None:
             nonlocal response_started
@@ -361,25 +452,9 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive, send_with_headers)
+            await self.app(scope, effective_receive, send_with_headers)
         except Exception as exc:
             logger.error("Unhandled HTTP error: %s", type(exc).__name__)
             if response_started:
                 raise
-            body = json.dumps(
-                {"detail": {"code": "internal_error", "message": "Internal server error"}}
-            ).encode("utf-8")
-            headers = _append_headers(
-                [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ]
-            )
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 500,
-                    "headers": headers,
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
+            await _send_json_error(500, "internal_error", "Internal server error")

@@ -403,3 +403,28 @@ def test_natural_language_identifier_queries_improve_recall_without_leaking_scop
     )
     assert len(hits_312) == 1 and hits_312[0].chunk == doc_312[0]
     assert kw.search("How do I tune pgvector ef_search?", scope_313, top_k=5) == ()
+
+
+def test_keyword_plan_caps_terms_at_32_and_handles_long_identifier_queries(database):
+    from app.database.postgres import _MAX_KEYWORD_TERMS, _extract_keyword_plan
+
+    assert _MAX_KEYWORD_TERMS == 32
+    many_idents = " ".join(f"mod_{i}.fn_{i}" for i in range(100))
+    focused_query, anchor_pair = _extract_keyword_plan(many_idents)
+    assert focused_query is not None
+    assert len(focused_query.split()) <= 32
+    assert anchor_pair is not None
+    anchor_expr, rank_expr = anchor_pair
+    assert len(anchor_expr.split(" | ")) <= 32
+    assert len(rank_expr.split(" | ")) <= 32
+
+    engine, _ = database
+    repo = PostgresVectorRepository(engine)
+    scope = IndexingService(FakeProvider(), repo).index(
+        make_chunks("asyncio.TaskGroup manages mod_0.fn_0 safely.", version="3.13.18"),
+        revision="term-cap-313",
+    )
+    long_query = ("asyncio.TaskGroup " + " ".join(f"other_{i}.sym_{i}" for i in range(150)))[:4000]
+    hits = KeywordSearch(repo).search(long_query, scope, top_k=5)
+    assert len(hits) == 1
+    assert hits[0].scope == scope

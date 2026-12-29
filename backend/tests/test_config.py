@@ -96,6 +96,32 @@ def test_generation_settings_from_environment(monkeypatch):
     assert settings.generation.premise_guard is False
 
 
+def test_openrouter_and_production_enforce_single_attempt_and_50s_timeout(monkeypatch):
+    monkeypatch.setenv("VERSIONLENS_GENERATION__PROVIDER", "openrouter")
+    openrouter_settings = Settings(_env_file=None)
+    assert openrouter_settings.generation.validation_retries == 0
+    assert openrouter_settings.generation.timeout_seconds == 50
+
+    monkeypatch.setenv("VERSIONLENS_ENVIRONMENT", "production")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__VALIDATION_RETRIES", "2")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__TIMEOUT_SECONDS", "120")
+    prod_settings = Settings(_env_file=None)
+    assert prod_settings.generation.validation_retries == 0
+    assert prod_settings.generation.timeout_seconds == 50
+
+    monkeypatch.setenv("VERSIONLENS_GENERATION__TIMEOUT_SECONDS", "30")
+    prod_shorter = Settings(_env_file=None)
+    assert prod_shorter.generation.validation_retries == 0
+    assert prod_shorter.generation.timeout_seconds == 30
+
+    monkeypatch.setenv("VERSIONLENS_ENVIRONMENT", "local")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__PROVIDER", "ollama")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__TIMEOUT_SECONDS", "90")
+    local_ollama = Settings(_env_file=None)
+    assert local_ollama.generation.validation_retries == 2
+    assert local_ollama.generation.timeout_seconds == 90
+
+
 @pytest.mark.parametrize(
     "options",
     [

@@ -187,7 +187,7 @@ class OpenRouterProvider:
                     auto_decompress=False,
                     timeout=aiohttp.ClientTimeout(
                         total=self.config.timeout_seconds,
-                        connect=5,
+                        connect=min(5, self.config.timeout_seconds),
                         sock_read=self.config.timeout_seconds,
                     ),
                 ) as session:

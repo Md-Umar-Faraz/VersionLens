@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ANSWER_TIMEOUT_MS,
   ApiError,
+  CATALOG_TIMEOUT_MS,
   getCorpora,
   getCorpusRevisions,
   getLiveness,
@@ -181,5 +183,80 @@ describe('api client', () => {
     const fallback = await getCorpusRevisions(new AbortController().signal)
     expect(fallback[0]?.scope).toEqual(SCOPE_312)
     expect(fallback[0]?.preferred).toBe(true)
+  })
+
+  it('uses bounded 120s answer and 90s catalog timeouts and distinguishes timeout from cancellation', async () => {
+    expect(ANSWER_TIMEOUT_MS).toBe(120_000)
+    expect(CATALOG_TIMEOUT_MS).toBe(90_000)
+
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      const sig = init?.signal
+      return new Promise((_resolve, reject) => {
+        if (sig?.aborted) {
+          reject(sig.reason ?? new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        sig?.addEventListener('abort', () => {
+          reject(sig.reason ?? new DOMException('Aborted', 'AbortError'))
+        })
+      })
+    })
+
+    // 1. Timeout when caller has NOT cancelled -> ApiError with code 'request_timeout'.
+    const fakeTimeoutController = new AbortController()
+    timeoutSpy.mockReturnValueOnce(fakeTimeoutController.signal)
+    const caller = new AbortController()
+    const pendingCatalog = getCorpusRevisions(caller.signal)
+    expect(timeoutSpy).toHaveBeenCalledWith(90_000)
+    fakeTimeoutController.abort(new DOMException('Signal timed out', 'TimeoutError'))
+    await expect(pendingCatalog).rejects.toMatchObject({
+      status: null,
+      code: 'request_timeout',
+    })
+
+    // 2. postAnswer timeout at 120s when caller has NOT cancelled -> ApiError with code 'request_timeout'.
+    const fakeAnswerTimeout = new AbortController()
+    timeoutSpy.mockReturnValueOnce(fakeAnswerTimeout.signal)
+    const answerTimeoutCaller = new AbortController()
+    const timedOutAnswer = postAnswer({ question: 'How?', scope: SCOPE_312 }, answerTimeoutCaller.signal)
+    expect(timeoutSpy).toHaveBeenCalledWith(120_000)
+    fakeAnswerTimeout.abort(new DOMException('Signal timed out', 'TimeoutError'))
+    await expect(timedOutAnswer).rejects.toMatchObject({
+      status: null,
+      code: 'request_timeout',
+    })
+    expect(answerTimeoutCaller.signal.aborted).toBe(false)
+
+    // 3. getLiveness timeout at 5s -> ApiError with code 'request_timeout'.
+    const fakeLiveTimeout = new AbortController()
+    timeoutSpy.mockReturnValueOnce(fakeLiveTimeout.signal)
+    const liveCaller = new AbortController()
+    const timedOutLive = getLiveness(liveCaller.signal)
+    expect(timeoutSpy).toHaveBeenCalledWith(5_000)
+    fakeLiveTimeout.abort(new DOMException('Signal timed out', 'TimeoutError'))
+    await expect(timedOutLive).rejects.toMatchObject({
+      status: null,
+      code: 'request_timeout',
+    })
+    expect(liveCaller.signal.aborted).toBe(false)
+
+    // 4. Caller abort on postAnswer and getLiveness preserves abort cancellation cleanly.
+    const unusedTimeout = new AbortController()
+    timeoutSpy.mockReturnValueOnce(unusedTimeout.signal)
+    const answerCaller = new AbortController()
+    const pendingAnswer = postAnswer({ question: 'How?', scope: SCOPE_312 }, answerCaller.signal)
+    expect(timeoutSpy).toHaveBeenCalledWith(120_000)
+    answerCaller.abort()
+    await expect(pendingAnswer).rejects.toThrow()
+    expect(answerCaller.signal.aborted).toBe(true)
+
+    const unusedLiveTimeout = new AbortController()
+    timeoutSpy.mockReturnValueOnce(unusedLiveTimeout.signal)
+    const abortedLiveCaller = new AbortController()
+    const cancelledLive = getLiveness(abortedLiveCaller.signal)
+    abortedLiveCaller.abort()
+    await expect(cancelledLive).rejects.not.toBeInstanceOf(ApiError)
+    expect(abortedLiveCaller.signal.aborted).toBe(true)
   })
 })

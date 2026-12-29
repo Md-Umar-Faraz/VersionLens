@@ -1,6 +1,7 @@
 """Read-only database, pgvector, and Alembic migration readiness checks."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 from alembic.config import Config
@@ -23,6 +24,7 @@ class DatabaseReadiness:
     expected_revision: str | None
 
 
+@lru_cache(maxsize=1)
 def _expected_alembic_head() -> str | None:
     config = Config(str(BACKEND_ROOT / "alembic.ini"))
     head: str | None = ScriptDirectory.from_config(config).get_current_head()

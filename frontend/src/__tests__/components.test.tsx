@@ -213,7 +213,7 @@ describe('QuestionForm', () => {
     )
     expect(screen.getByRole('button', { name: 'Generating answer…' })).toBeDisabled()
     expect(screen.getByLabelText('Ask a question')).toBeDisabled()
-    expect(screen.getByRole('status')).toHaveTextContent('Retrieving evidence and generating a local answer.')
+    expect(screen.getByRole('status')).toHaveTextContent('Retrieving evidence and generating an answer.')
   })
 })
 
@@ -356,5 +356,60 @@ describe('App integration states', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('HTTP 503 · generation_unavailable')
     })
+  })
+
+  it('releases pending UI state and renders request_timeout when postAnswer times out at 120s', async () => {
+    const user = userEvent.setup()
+    const timeoutController = new AbortController()
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      if (ms === 120_000) return timeoutController.signal
+      return realTimeout(ms)
+    })
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input)
+      if (url.endsWith('/health/live')) {
+        return Promise.resolve(jsonResponse({ status: 'ok', service: 'versionlens-api', version: '0.1.0' }))
+      }
+      if (url.endsWith('/corpora/revisions')) {
+        return Promise.resolve(
+          jsonResponse([
+            {
+              scope: SCOPE_312,
+              revision: 'python-3.12.16-clean-v2',
+              document_count: 2,
+              chunk_count: 91,
+              clean_parser: true,
+              preferred: true,
+            },
+          ]),
+        )
+      }
+      const sig = init?.signal
+      return new Promise<Response>((_resolve, reject) => {
+        sig?.addEventListener('abort', () => {
+          reject(sig.reason ?? new DOMException('Timed out', 'TimeoutError'))
+        })
+      })
+    })
+
+    render(<App />)
+    await screen.findByLabelText('Library')
+    await user.selectOptions(screen.getByLabelText('Library'), 'python')
+    await user.selectOptions(screen.getByLabelText('Version'), '3.12.16')
+    await user.type(screen.getByLabelText('Ask a question'), 'What is TaskGroup?')
+    await user.click(screen.getByRole('button', { name: 'Ask VersionLens' }))
+
+    expect(screen.getByRole('button', { name: 'Generating answer…' })).toBeDisabled()
+    expect(screen.getByLabelText('Ask a question')).toBeDisabled()
+
+    timeoutController.abort(new DOMException('Signal timed out', 'TimeoutError'))
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('request_timeout')
+    })
+    expect(screen.getByRole('button', { name: 'Ask VersionLens' })).toBeEnabled()
+    expect(screen.getByLabelText('Ask a question')).toBeEnabled()
   })
 })

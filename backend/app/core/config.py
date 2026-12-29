@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -78,8 +78,11 @@ class Settings(BaseSettings):
             if provider == "openrouter":
                 value.setdefault("base_url", DEFAULT_OPENROUTER_BASE_URL)
                 value.setdefault("model", DEFAULT_OPENROUTER_MODEL)
+                value.setdefault("validation_retries", 0)
+                value.setdefault("timeout_seconds", 50)
+            else:
+                value.setdefault("validation_retries", 1)
             value.setdefault("keep_alive", 120)
-            value.setdefault("validation_retries", 1)
             value.setdefault("premise_guard", True)
             for name in (
                 "context_tokens",
@@ -152,3 +155,15 @@ class Settings(BaseSettings):
             # Accessing port also rejects invalid or out-of-range port numbers.
             _ = parsed.port
         return origins
+
+    @model_validator(mode="after")
+    def enforce_production_generation_bounds(self) -> "Settings":
+        if self.environment == "production":
+            updates: dict[str, int] = {}
+            if self.generation.validation_retries != 0:
+                updates["validation_retries"] = 0
+            if self.generation.provider == "openrouter" and self.generation.timeout_seconds > 50:
+                updates["timeout_seconds"] = 50
+            if updates:
+                self.generation = self.generation.model_copy(update=updates)
+        return self

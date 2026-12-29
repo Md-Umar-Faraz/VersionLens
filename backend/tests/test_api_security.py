@@ -38,12 +38,18 @@ def _make_app(settings: Settings, *, factory_spy: Mock | None = None):
     return app
 
 
-def _assert_security_headers(response, *, expect_no_store: bool = True) -> None:
+def _assert_security_headers(
+    response, *, expect_no_store: bool = True, expect_api_csp: bool = True
+) -> None:
     assert response.headers.get("x-content-type-options") == "nosniff"
     assert response.headers.get("x-frame-options") == "DENY"
     assert response.headers.get("referrer-policy") == "no-referrer"
     if expect_no_store:
         assert response.headers.get("cache-control") == "no-store"
+    if expect_api_csp:
+        assert response.headers.get("content-security-policy") == (
+            "default-src 'none'; frame-ancestors 'none'"
+        )
 
 
 async def test_api_key_optional_public_access_and_validation(monkeypatch):
@@ -776,3 +782,188 @@ async def test_simultaneous_slot_competition_releases_cleanly_on_outcomes_and_ca
         ok = await client.post("/api/v1/answers", json=_answer_payload())
         assert ok.status_code == 200
         assert app.state.answer_guard.has_reservation is False
+
+
+async def test_request_body_size_limits_and_spoofed_chunked_enforcement():
+    import json
+
+    from app.api.security import SecurityHeadersMiddleware
+
+    app = _make_app(Settings(_env_file=None, api_key="secret-test-key"))
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Content-Length above 128 KiB limit returns 413 BEFORE auth or JSON parsing.
+        oversized_malformed = b"{" + b"a" * (128 * 1024)
+        resp = await client.post(
+            "/api/v1/answers",
+            content=oversized_malformed,
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 413
+        assert resp.json() == {
+            "detail": {
+                "code": "payload_too_large",
+                "message": "Request body exceeds maximum allowed size",
+            }
+        }
+        _assert_security_headers(resp)
+
+        # 2. Other HTTP routes enforce 16 KiB limit.
+        other_oversized = await client.post(
+            "/api/v1/corpora",
+            content=b"x" * (16 * 1024 + 1),
+            headers={"Content-Type": "application/json"},
+        )
+        assert other_oversized.status_code == 413
+        _assert_security_headers(other_oversized)
+
+        # 3. Body exactly at the 128 KiB limit passes middleware to FastAPI/auth cleanly.
+        prefix = b'{"question":"'
+        suffix = b'","scope":' + json.dumps(SCOPE.model_dump()).encode("utf-8") + b"}"
+        exact_q_len = (128 * 1024) - len(prefix) - len(suffix)
+        exact_payload = prefix + (b"x" * exact_q_len) + suffix
+        assert len(exact_payload) == 128 * 1024
+        exact_resp = await client.post(
+            "/api/v1/answers",
+            content=exact_payload,
+            headers={"Content-Type": "application/json", "X-API-Key": "secret-test-key"},
+        )
+        # Reaches AnswerRequest validation (422 question > 4000), proving 128 KiB passed middleware.
+        assert exact_resp.status_code == 422
+
+        # Normal answer request still works when authorized.
+        ok = await client.post(
+            "/api/v1/answers",
+            json=_answer_payload(),
+            headers={"X-API-Key": "secret-test-key"},
+        )
+        assert ok.status_code == 200
+
+    # 4. Raw ASGI multi-chunk stream without Content-Length and spoofed smaller Content-Length
+    # must reject with 413 BEFORE invoking downstream app / JSON parsing.
+    for extra_headers in ([], [(b"content-length", b"64")]):
+        downstream_called = False
+
+        async def downstream(scope, receive, send):
+            nonlocal downstream_called
+            downstream_called = True
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = SecurityHeadersMiddleware(downstream)
+        chunks = [
+            {"type": "http.request", "body": b"x" * (64 * 1024), "more_body": True},
+            {"type": "http.request", "body": b"y" * (64 * 1024 + 1), "more_body": True},
+            {"type": "http.request", "body": b"z" * 1024, "more_body": False},
+        ]
+
+        async def fake_receive(stream_chunks=chunks):
+            return stream_chunks.pop(0) if stream_chunks else {"type": "http.disconnect"}
+
+        sent: list[dict] = []
+
+        async def fake_send(msg, recorded=sent):
+            recorded.append(msg)
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/answers",
+            "headers": extra_headers,
+        }
+        await middleware(scope, fake_receive, fake_send)
+        assert downstream_called is False
+        assert sent[0]["status"] == 413
+        assert len(chunks) == 1  # Stopped immediately once limit was crossed.
+        headers = dict(sent[0]["headers"])
+        assert headers[b"content-security-policy"] == b"default-src 'none'; frame-ancestors 'none'"
+
+
+async def test_asgi_middleware_rejects_malformed_conflicting_cl_and_handles_disconnect():
+    import json
+
+    from app.api.security import SecurityHeadersMiddleware
+
+    async def _send_with_headers(headers):
+        state = {"downstream": False, "receive": False}
+
+        async def downstream(scope, receive, send):
+            state["downstream"] = True
+
+        async def fail_receive():
+            state["receive"] = True
+            return {"type": "http.disconnect"}
+
+        sent: list[dict] = []
+
+        async def fake_send(msg):
+            sent.append(msg)
+
+        middleware = SecurityHeadersMiddleware(downstream)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/answers",
+            "headers": headers,
+        }
+        await asyncio.wait_for(middleware(scope, fail_receive, fake_send), timeout=1.0)
+        return state, sent
+
+    # 1. Malformed, negative, and conflicting Content-Length -> 400 before reading receive()
+    invalid_header_cases = [
+        [(b"content-length", b"abc")],
+        [(b"content-length", b"+10")],
+        [(b"content-length", b"10, 20")],
+        [(b"content-length", b"")],
+        [(b"content-length", b"-1")],
+        [(b"content-length", b"-100")],
+        [(b"content-length", b"10"), (b"content-length", b"20")],
+    ]
+    for bad_headers in invalid_header_cases:
+        state, sent = await _send_with_headers(bad_headers)
+        assert state["downstream"] is False
+        assert state["receive"] is False
+        assert sent[0]["status"] == 400
+        body = json.loads(sent[1]["body"])
+        assert body["detail"]["code"] == "invalid_content_length"
+        headers = dict(sent[0]["headers"])
+        assert headers[b"x-content-type-options"] == b"nosniff"
+        assert headers[b"cache-control"] == b"no-store"
+        assert headers[b"content-security-policy"] == b"default-src 'none'; frame-ancestors 'none'"
+
+    # 2. Client disconnect mid-stream breaks cleanly without deadlock or unbounded buffering.
+    observed_messages: list[dict] = []
+
+    async def disconnecting_downstream(scope, receive, send):
+        while True:
+            msg = await receive()
+            observed_messages.append(msg)
+            if msg["type"] == "http.disconnect":
+                break
+        await send({"type": "http.response.start", "status": 499, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    stream_events = [
+        {"type": "http.request", "body": b'{"question":"hi"', "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+
+    async def stream_receive():
+        return stream_events.pop(0) if stream_events else {"type": "http.disconnect"}
+
+    disconnect_sent: list[dict] = []
+
+    async def disconnect_send(msg):
+        disconnect_sent.append(msg)
+
+    middleware = SecurityHeadersMiddleware(disconnecting_downstream)
+    await asyncio.wait_for(
+        middleware(
+            {"type": "http", "method": "POST", "path": "/api/v1/answers", "headers": []},
+            stream_receive,
+            disconnect_send,
+        ),
+        timeout=1.0,
+    )
+    assert [m["type"] for m in observed_messages] == ["http.request", "http.disconnect"]
+    assert disconnect_sent[0]["status"] == 499

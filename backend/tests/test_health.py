@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -293,3 +293,63 @@ async def test_check_ollama_readiness_handles_statuses(monkeypatch):
 
     install(TimeoutError())
     assert await check_ollama_readiness(config) == ("unavailable", False)
+
+
+async def test_readiness_caches_alembic_head_and_coalesces_within_5s_ttl(monkeypatch):
+    import asyncio
+
+    from app.api.health import ReadinessCache
+    from app.database.health import _expected_alembic_head
+
+    _expected_alembic_head.cache_clear()
+    assert _expected_alembic_head() == "0002"
+    assert _expected_alembic_head() == "0002"
+    assert _expected_alembic_head.cache_info().hits >= 1
+
+    calls = 0
+    db_state = [
+        DatabaseReadiness("ready", "ready", "0.8.7", "ready", "0002", "0002"),
+        DatabaseReadiness("unavailable", "unknown", None, "unknown", None, "0002"),
+        DatabaseReadiness("ready", "ready", "0.8.7", "ready", "0002", "0002"),
+    ]
+
+    def fake_db_check(_settings):
+        nonlocal calls
+        calls += 1
+        return db_state[min(calls - 1, len(db_state) - 1)]
+
+    monkeypatch.setattr("app.api.health.check_database_readiness", fake_db_check)
+    monkeypatch.setattr(
+        "app.api.health.check_ollama_readiness", AsyncMock(return_value=("ready", True))
+    )
+
+    clock = [100.0]
+    app = create_app(Settings(_env_file=None))
+    app.state.readiness_cache = ReadinessCache(ttl_seconds=5.0, clock=lambda: clock[0])
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as test_client:
+        # Concurrent calls within TTL execute only one probe.
+        r1, r2 = await asyncio.gather(
+            test_client.get("/api/v1/health/ready"),
+            test_client.get("/api/v1/health/ready"),
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert calls == 1
+
+        # Within 5s TTL -> cache hit, no extra DB query.
+        clock[0] += 4.9
+        r3 = await test_client.get("/api/v1/health/ready")
+        assert r3.status_code == 200
+        assert calls == 1
+
+        # After 5s TTL -> refreshes and returns unhealthy 503 accurately.
+        clock[0] += 0.2
+        r4 = await test_client.get("/api/v1/health/ready")
+        assert r4.status_code == 503
+        assert calls == 2
+
+        # Unhealthy 503 is NOT cached past the 5s TTL.
+        clock[0] += 5.1
+        r5 = await test_client.get("/api/v1/health/ready")
+        assert r5.status_code == 200
+        assert calls == 3

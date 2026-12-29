@@ -23,7 +23,7 @@ router = APIRouter(prefix="/answers", tags=["answers"])
 
 class AnswerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    question: str = Field(min_length=1, max_length=64000)
+    question: str = Field(min_length=1, max_length=4000)
     scope: CorpusScope
 
     @field_validator("question")
@@ -97,7 +97,7 @@ async def answer(
             502,
             detail={
                 "code": "generation_failed",
-                "message": "Local generation failed validation or execution",
+                "message": "Answer generation failed validation or execution",
             },
         ) from error
     except ValueError as error:

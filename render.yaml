@@ -35,6 +35,10 @@ services:
         value: openrouter/free
       - key: VERSIONLENS_GENERATION__REASONING_EFFORT
         value: none
+      - key: VERSIONLENS_GENERATION__VALIDATION_RETRIES
+        value: "0"
+      - key: VERSIONLENS_GENERATION__TIMEOUT_SECONDS
+        value: "50"
       - key: VERSIONLENS_DATABASE_URL
         sync: false
       - key: OPENROUTER_API_KEY
@@ -45,8 +49,7 @@ services:
       - key: VERSIONLENS_CORS_ORIGINS
         sync: false
 
-  # Assumes https://versionlens-api.onrender.com is assigned; update destination
-  # (and VERSIONLENS_CORS_ORIGINS if needed) when Render assigns the actual hostname.
+  # Matches the assigned Render API service hostname; update VERSIONLENS_CORS_ORIGINS if cross-origin browser requests are used.
   - type: web
     name: versionlens-web
     runtime: static
@@ -56,7 +59,7 @@ services:
     routes:
       - type: rewrite
         source: /api/*
-        destination: https://versionlens-api.onrender.com/api/*
+        destination: https://versionlens-api-kzy6.onrender.com/api/*
       - type: rewrite
         source: /*
         destination: /index.html
