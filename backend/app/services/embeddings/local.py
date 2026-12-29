@@ -1,4 +1,4 @@
-"""CPU Sentence Transformers adapter. Local cache only; never downloads assets."""
+"""CPU Transformers embedding adapter. Local cache only; never downloads assets."""
 
 import hashlib
 import importlib
@@ -16,6 +16,7 @@ BASELINE = EmbeddingProfile(
     dimension=384,
     max_tokens=256,
     tokenizer_sha256="be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
+    # Preserved to match Neon corpus profile_id after >=0.999999 parity verification.
     implementation="st6.2.0-transformers5.22.1-torch2.15.0-tokenizers0.23.3-v1",
 )
 
@@ -29,7 +30,7 @@ class SentenceTransformerProvider:
         self.cache_dir = cache_dir
         self.batch_size = batch_size
         self._tokenizer: Any = None
-        self._model: Any = None
+        self._model: tuple[Any, Any, Any] | None = None
 
     @property
     def profile(self) -> EmbeddingProfile:
@@ -79,10 +80,9 @@ class SentenceTransformerProvider:
         except Exception as error:
             raise EmbeddingError("Tokenization failed") from error
 
-    def _load_model(self) -> Any:
+    def _load_model(self) -> tuple[Any, Any, Any]:
         if self._model is None:
             expected = {
-                "sentence-transformers": "6.2.0",
                 "transformers": "5.22.1",
                 "torch": "2.15.0",
                 "tokenizers": "0.23.3",
@@ -90,22 +90,36 @@ class SentenceTransformerProvider:
             try:
                 if any(version(name).split("+")[0] != pin for name, pin in expected.items()):
                     raise ModelUnavailable("Embedding runtime does not match the pinned profile")
-                module = importlib.import_module("sentence_transformers")
-                model = module.SentenceTransformer(
+                transformers = importlib.import_module("transformers")
+                torch = importlib.import_module("torch")
+                torch.set_num_threads(1)
+                tokenizer = transformers.AutoTokenizer.from_pretrained(
                     self.profile.model_name,
                     revision=self.profile.model_revision,
-                    cache_folder=str(self.cache_dir),
+                    cache_dir=str(self.cache_dir),
                     local_files_only=True,
                     trust_remote_code=False,
                     token=False,
-                    device="cpu",
-                    model_kwargs={"use_safetensors": True},
+                    use_fast=True,
                 )
-                if model.get_embedding_dimension() != self.profile.dimension:
+                model = transformers.AutoModel.from_pretrained(
+                    self.profile.model_name,
+                    revision=self.profile.model_revision,
+                    cache_dir=str(self.cache_dir),
+                    local_files_only=True,
+                    trust_remote_code=False,
+                    token=False,
+                    use_safetensors=True,
+                )
+                config = getattr(model, "config", None)
+                if getattr(config, "hidden_size", None) != self.profile.dimension:
                     raise ModelUnavailable("Local model dimension does not match the profile")
-                if model.max_seq_length != self.profile.max_tokens:
+                max_positions = getattr(config, "max_position_embeddings", None)
+                if isinstance(max_positions, int) and max_positions < self.profile.max_tokens:
                     raise ModelUnavailable("Local model token limit does not match the profile")
-                self._model = model
+                model = model.to("cpu")
+                model.eval()
+                self._model = (tokenizer, model, torch)
             except ModelUnavailable:
                 raise
             except (PackageNotFoundError, ImportError) as error:
@@ -126,15 +140,28 @@ class SentenceTransformerProvider:
                 f"Input indexes exceed {self.profile.max_tokens} tokens: {oversized}"
             )
         try:
-            encoded = self._load_model().encode(
-                list(texts),
-                batch_size=self.batch_size,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-                show_progress_bar=False,
-                prompt="",
-            )
-            return validate_vectors(encoded.tolist(), len(texts), self.profile)
+            tokenizer, model, torch = self._load_model()
+            vectors: list[list[float]] = []
+            with torch.inference_mode():
+                for start in range(0, len(texts), self.batch_size):
+                    batch = list(texts[start : start + self.batch_size])
+                    encoded = tokenizer(
+                        batch,
+                        padding=True,
+                        truncation=True,
+                        max_length=self.profile.max_tokens,
+                        return_tensors="pt",
+                    )
+                    outputs = model(**encoded)
+                    last_hidden_state = outputs.last_hidden_state
+                    attention_mask = encoded["attention_mask"]
+                    mask = attention_mask.unsqueeze(-1).expand(last_hidden_state.size()).float()
+                    summed = torch.sum(last_hidden_state * mask, dim=1)
+                    counts_mask = torch.clamp(mask.sum(dim=1), min=1e-9)
+                    pooled = summed / counts_mask
+                    normalized = torch.nn.functional.normalize(pooled, p=2, dim=1)
+                    vectors.extend(normalized.cpu().tolist())
+            return validate_vectors(vectors, len(texts), self.profile)
         except EmbeddingError:
             raise
         except Exception as error:

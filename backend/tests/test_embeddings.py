@@ -1,5 +1,7 @@
 import hashlib
+import math
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -93,22 +95,125 @@ def test_oversized_input_is_rejected_before_loading_weights(tmp_path, monkeypatc
     load.assert_not_called()
 
 
-def test_encode_uses_normalized_cpu_profile_and_checks_output(tmp_path, monkeypatch):
-    provider = SentenceTransformerProvider(tmp_path, batch_size=2)
-    monkeypatch.setattr(provider, "token_counts", lambda texts: (256,))
-    row = [1.0] + [0.0] * 383
-    model = Mock()
-    model.encode.return_value.tolist.return_value = [row]
-    monkeypatch.setattr(provider, "_load_model", lambda: model)
-    assert provider.embed(["text"]) == (tuple(row),)
-    assert model.encode.call_args.kwargs == dict(
-        batch_size=2,
-        normalize_embeddings=True,
-        convert_to_numpy=True,
-        show_progress_bar=False,
-        prompt="",
+class _FakeTensor:
+    def __init__(self, data):
+        self.data = data
+
+    def size(self):
+        return (len(self.data), len(self.data[0]), len(self.data[0][0]))
+
+    def unsqueeze(self, dim):
+        assert dim == -1
+        return _FakeTensor([[[v] for v in seq] for seq in self.data])
+
+    def expand(self, shape):
+        dim_size = shape[2]
+        return _FakeTensor([[[cell[0]] * dim_size for cell in seq] for seq in self.data])
+
+    def float(self):
+        return _FakeTensor([[[float(x) for x in tok] for tok in seq] for seq in self.data])
+
+    def __mul__(self, other):
+        return _FakeTensor(
+            [
+                [
+                    [a * b for a, b in zip(t1, t2, strict=True)]
+                    for t1, t2 in zip(s1, s2, strict=True)
+                ]
+                for s1, s2 in zip(self.data, other.data, strict=True)
+            ]
+        )
+
+    def sum(self, dim):
+        assert dim == 1
+        return _FakeTensor(
+            [
+                [sum(seq[t][d] for t in range(len(seq))) for d in range(len(seq[0]))]
+                for seq in self.data
+            ]
+        )
+
+    def __truediv__(self, other):
+        return _FakeTensor(
+            [
+                [a / b for a, b in zip(r1, r2, strict=True)]
+                for r1, r2 in zip(self.data, other.data, strict=True)
+            ]
+        )
+
+    def cpu(self):
+        return self
+
+    def tolist(self):
+        return self.data
+
+
+def _make_fake_torch():
+    def _sum(tensor, dim):
+        return tensor.sum(dim)
+
+    def _clamp(tensor, min):
+        return _FakeTensor([[max(v, min) for v in row] for row in tensor.data])
+
+    def _normalize(tensor, p, dim):
+        assert p == 2 and dim == 1
+        rows = []
+        for row in tensor.data:
+            norm = math.sqrt(sum(v * v for v in row)) or 1.0
+            rows.append([v / norm for v in row])
+        return _FakeTensor(rows)
+
+    return SimpleNamespace(
+        set_num_threads=Mock(),
+        inference_mode=Mock(side_effect=lambda: nullcontext()),
+        sum=_sum,
+        clamp=_clamp,
+        nn=SimpleNamespace(functional=SimpleNamespace(normalize=_normalize)),
     )
-    model.encode.side_effect = RuntimeError("private details")
+
+
+def test_encode_uses_mean_pooling_l2_norm_and_batches(tmp_path, monkeypatch):
+    provider = SentenceTransformerProvider(tmp_path, batch_size=2)
+    monkeypatch.setattr(provider, "token_counts", lambda texts: tuple(3 for _ in texts))
+    fake_torch = _make_fake_torch()
+    dim = BASELINE.dimension
+    calls = []
+
+    def fake_tokenizer(batch, **kwargs):
+        calls.append((batch, kwargs))
+        if len(batch) == 2:
+            # First item has 2 active tokens + 1 masked pad token (noise=999 must be ignored).
+            return {
+                "input_ids": [[1, 2, 0], [1, 2, 3]],
+                "attention_mask": _FakeTensor([[1, 1, 0], [1, 1, 1]]),
+            }
+        return {"input_ids": [[1, 2]], "attention_mask": _FakeTensor([[1, 1]])}
+
+    def fake_model(**encoded):
+        t0 = [2.0] + [0.0] * (dim - 1)
+        t1 = [0.0, 2.0] + [0.0] * (dim - 2)
+        t_pad = [999.0] * dim
+        t2 = [3.0] + [0.0] * (dim - 1)
+        t3 = [0.0, 4.0] + [0.0] * (dim - 2)
+        if len(encoded["input_ids"]) == 2:
+            return SimpleNamespace(last_hidden_state=_FakeTensor([[t0, t1, t_pad], [t2, t2, t2]]))
+        return SimpleNamespace(last_hidden_state=_FakeTensor([[t3, t3]]))
+
+    monkeypatch.setattr(provider, "_load_model", lambda: (fake_tokenizer, fake_model, fake_torch))
+    vectors = provider.embed(["a", "b", "c"])
+    assert len(vectors) == 3
+    assert [batch for batch, _ in calls] == [["a", "b"], ["c"]]
+    assert all(
+        kwargs == {"padding": True, "truncation": True, "max_length": 256, "return_tensors": "pt"}
+        for _, kwargs in calls
+    )
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    assert vectors[0][:2] == pytest.approx((inv_sqrt2, inv_sqrt2))
+    assert vectors[1][:2] == pytest.approx((1.0, 0.0))
+    assert vectors[2][:2] == pytest.approx((0.0, 1.0))
+
+    failing = Mock(side_effect=RuntimeError("private details"))
+    monkeypatch.setattr(provider, "_load_model", lambda: (fake_tokenizer, failing, fake_torch))
     with pytest.raises(EmbeddingError, match="Local embedding generation failed"):
         provider.embed(["text"])
 
@@ -168,51 +273,95 @@ def test_model_loading_uses_pinned_local_verified_safetensors_cpu(tmp_path, monk
     from app.services.embeddings import local
 
     versions = {
-        "sentence-transformers": "6.2.0",
         "transformers": "5.22.1",
         "torch": "2.15.0",
         "tokenizers": "0.23.3",
     }
     monkeypatch.setattr(local, "version", versions.__getitem__)
-    model = Mock(max_seq_length=256)
-    model.get_embedding_dimension.return_value = 384
-    constructor = Mock(return_value=model)
+    fake_tokenizer = object()
+    fake_model = Mock()
+    fake_model.config = SimpleNamespace(hidden_size=384, max_position_embeddings=512)
+    fake_model.to.return_value = fake_model
+    tok_from_pretrained = Mock(return_value=fake_tokenizer)
+    mdl_from_pretrained = Mock(return_value=fake_model)
+    fake_torch = SimpleNamespace(set_num_threads=Mock())
     monkeypatch.setitem(
-        sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=constructor)
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=tok_from_pretrained),
+            AutoModel=SimpleNamespace(from_pretrained=mdl_from_pretrained),
+        ),
     )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
+
     provider = SentenceTransformerProvider(tmp_path)
-    assert provider._load_model() is provider._load_model()
-    model.get_embedding_dimension.assert_called_once()
-    model.get_sentence_embedding_dimension.assert_not_called()
-    constructor.assert_called_once()
-    options = constructor.call_args.kwargs
-    assert options["device"] == "cpu" and options["trust_remote_code"] is False
-    assert options["local_files_only"] is True and options["token"] is False
-    assert options["revision"] == BASELINE.model_revision
-    assert options["model_kwargs"] == {"use_safetensors": True}
+    loaded = provider._load_model()
+    assert loaded is provider._load_model()
+    assert loaded == (fake_tokenizer, fake_model, fake_torch)
+    assert "sentence_transformers" not in sys.modules
+    fake_torch.set_num_threads.assert_called_once_with(1)
+    fake_model.to.assert_called_once_with("cpu")
+    fake_model.eval.assert_called_once()
+    tok_from_pretrained.assert_called_once()
+    mdl_from_pretrained.assert_called_once()
+    tok_opts = tok_from_pretrained.call_args.kwargs
+    mdl_opts = mdl_from_pretrained.call_args.kwargs
+    assert tok_opts["local_files_only"] is True and tok_opts["trust_remote_code"] is False
+    assert tok_opts["token"] is False and tok_opts["revision"] == BASELINE.model_revision
+    assert tok_opts["use_fast"] is True
+    assert mdl_opts["local_files_only"] is True and mdl_opts["trust_remote_code"] is False
+    assert mdl_opts["token"] is False and mdl_opts["revision"] == BASELINE.model_revision
+    assert mdl_opts["use_safetensors"] is True
 
 
-def test_model_loading_rejects_dimension_mismatch_without_deprecated_api(tmp_path, monkeypatch):
+def test_model_loading_rejects_dimension_mismatch(tmp_path, monkeypatch):
     from app.services.embeddings import local
 
     versions = {
-        "sentence-transformers": "6.2.0",
         "transformers": "5.22.1",
         "torch": "2.15.0",
         "tokenizers": "0.23.3",
     }
     monkeypatch.setattr(local, "version", versions.__getitem__)
-    model = Mock(max_seq_length=256)
-    model.get_embedding_dimension.return_value = 768
+    fake_model = Mock()
+    fake_model.config = SimpleNamespace(hidden_size=768, max_position_embeddings=512)
     monkeypatch.setitem(
         sys.modules,
-        "sentence_transformers",
-        SimpleNamespace(SentenceTransformer=Mock(return_value=model)),
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=Mock(return_value=object())),
+            AutoModel=SimpleNamespace(from_pretrained=Mock(return_value=fake_model)),
+        ),
     )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(set_num_threads=Mock()))
     with pytest.raises(ModelUnavailable, match="dimension does not match"):
         SentenceTransformerProvider(tmp_path)._load_model()
-    model.get_embedding_dimension.assert_called_once()
-    model.get_sentence_embedding_dimension.assert_not_called()
+
+
+def test_model_loading_rejects_max_position_embeddings_below_profile(tmp_path, monkeypatch):
+    from app.services.embeddings import local
+
+    versions = {
+        "transformers": "5.22.1",
+        "torch": "2.15.0",
+        "tokenizers": "0.23.3",
+    }
+    monkeypatch.setattr(local, "version", versions.__getitem__)
+    fake_model = Mock()
+    fake_model.config = SimpleNamespace(hidden_size=384, max_position_embeddings=128)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=Mock(return_value=object())),
+            AutoModel=SimpleNamespace(from_pretrained=Mock(return_value=fake_model)),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(set_num_threads=Mock()))
+    with pytest.raises(ModelUnavailable, match="token limit does not match"):
+        SentenceTransformerProvider(tmp_path)._load_model()
 
 
 def test_missing_runtime_has_safe_error(tmp_path, monkeypatch):
