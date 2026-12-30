@@ -67,6 +67,16 @@ def openrouter_endpoint(value: str) -> str:
 
 
 class GenerationConfig(BaseModel):
+    """Generation budgets and provider settings.
+
+    Note: ``context_tokens``, ``output_tokens``, ``template_reserve``, and
+    ``input_budget`` govern conservative UTF-8 *byte* budgets in
+    ``GenerationRequest.budget_units`` (prompt bytes + compact JSON schema bytes),
+    not remote LLM tokenizer counts. Local Ollama keeps ``4096`` (2816 B input
+    budget); OpenRouter defaults to ``8192`` (6912 B input budget) while keeping
+    ``output_tokens`` capped at ``768``.
+    """
+
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     provider: Literal["ollama", "openrouter"] = "ollama"
@@ -99,12 +109,15 @@ class GenerationConfig(BaseModel):
                 object.__setattr__(self, "base_url", normalized_url)
             if not is_valid_openrouter_model(self.model):
                 raise ValueError("An explicit OpenRouter provider/model identifier is required")
+            if "context_tokens" not in self.model_fields_set:
+                object.__setattr__(self, "context_tokens", 8192)
         if self.output_tokens + self.template_reserve >= self.context_tokens:
             raise ValueError("Context must leave room for the input prompt")
         return self
 
     @property
     def input_budget(self) -> int:
+        # Byte-based upper bound passed to select_evidence / GenerationRequest.budget_units.
         return self.context_tokens - self.output_tokens - self.template_reserve
 
 
@@ -195,8 +208,8 @@ class GenerationRequest:
 
     @property
     def budget_units(self) -> int:
-        # Conservative byte accounting, NOT a model tokenizer. Include schema
-        # separately because Ollama may incorporate it into the formatted prompt.
+        # Prompt budget is enforced in UTF-8 bytes (via GenerationConfig.input_budget,
+        # NOT a model tokenizer), including compact JSON schema bytes sent to providers.
         return (
             len(self.system.encode("utf-8"))
             + len(self.user.encode("utf-8"))

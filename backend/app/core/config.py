@@ -80,6 +80,8 @@ class Settings(BaseSettings):
                 value.setdefault("model", DEFAULT_OPENROUTER_MODEL)
                 value.setdefault("validation_retries", 0)
                 value.setdefault("timeout_seconds", 50)
+                # context_tokens bounds byte-based GenerationRequest.budget_units (6912 B).
+                value.setdefault("context_tokens", 8192)
             else:
                 value.setdefault("validation_retries", 1)
             value.setdefault("keep_alive", 120)

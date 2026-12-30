@@ -428,3 +428,250 @@ def test_keyword_plan_caps_terms_at_32_and_handles_long_identifier_queries(datab
     hits = KeywordSearch(repo).search(long_query, scope, top_k=5)
     assert len(hits) == 1
     assert hits[0].scope == scope
+
+
+def test_section_siblings_enforces_scope_section_and_bounds(database):
+    from hashlib import sha256
+
+    from app.database.contracts import prepare_plan
+    from app.database.postgres import PostgresVectorRepository
+    from app.ingestion.chunk_models import ChunkPart, DocumentChunk
+    from app.retrieval.hybrid import HybridSearch
+    from app.retrieval.keyword import KeywordSearch
+    from app.retrieval.models import HybridConfig
+    from app.retrieval.semantic import SemanticSearch
+    from app.services.embeddings.models import EmbeddingProfile
+
+    engine, _config = database
+    repo = PostgresVectorRepository(engine)
+    profile = EmbeddingProfile(
+        model_name="test-sibling-384",
+        model_revision="a" * 40,
+        dimension=384,
+        max_tokens=256,
+        tokenizer_sha256="b" * 64,
+        implementation="test-v1",
+    )
+    tg_heading = ("Coroutines and tasks\u00b6", "Task groups\u00b6")
+    other_heading = ("Coroutines and tasks\u00b6", "Sleeping\u00b6")
+    url = "https://docs.python.org/3.13/library/asyncio-task.html"
+    other_url = "https://docs.python.org/3.13/library/asyncio-runner.html"
+
+    def make_chunk(
+        version: str,
+        doc_key: str,
+        idx: int,
+        heading_path: tuple[str, ...],
+        prose: str,
+        page_url: str = url,
+    ) -> DocumentChunk:
+        doc_id = "doc_" + sha256(f"{version}:{doc_key}".encode()).hexdigest()
+        parts = (
+            ChunkPart("heading", heading_path[-1], page_url, 0, 0, len(heading_path[-1])),
+            ChunkPart("text", prose, page_url, 1, 0, len(prose)),
+        )
+        content = f"{heading_path[-1]}\n\n{prose}"
+        return DocumentChunk(
+            chunk_id="chunk_" + sha256(f"{version}:{doc_key}:{idx}:{content}".encode()).hexdigest(),
+            document_id=doc_id,
+            library_name="python",
+            version=version,
+            heading_path=heading_path,
+            source_url=page_url,
+            content_hash=sha256(content.encode("utf-8")).hexdigest(),
+            chunk_index=idx,
+            content=content,
+            parts=parts,
+        )
+
+    c0 = make_chunk(
+        "3.13.18",
+        "asyncio",
+        0,
+        tg_heading,
+        "Introductory context for asynchronous programming primitives in Python documentation.",
+    )
+    c1 = make_chunk(
+        "3.13.18",
+        "asyncio",
+        1,
+        tg_heading,
+        "class asyncio.TaskGroup is an asynchronous context manager holding tasks created via "
+        "create_task() inside the active coroutine block.",
+    )
+    c2 = make_chunk("3.13.18", "asyncio", 2, tg_heading, "Short.")
+    c3 = make_chunk(
+        "3.13.18",
+        "asyncio",
+        3,
+        tg_heading,
+        "When leaving the asynchronous context manager, the exit block awaits every remaining task "
+        "and gathers failures into ExceptionGroup.",
+    )
+    c4 = make_chunk(
+        "3.13.18",
+        "asyncio",
+        4,
+        tg_heading,
+        "Whenever any child task raises an exception other than CancelledError, all other tasks "
+        "belonging to the group are cancelled.",
+    )
+    c5 = make_chunk(
+        "3.13.18",
+        "asyncio",
+        5,
+        tg_heading,
+        "This later paragraph sits beyond max_per_anchor=3 and must not be fetched for anchor 1.",
+    )
+    c6 = make_chunk(
+        "3.13.18",
+        "asyncio",
+        6,
+        other_heading,
+        "Different section content about sleeping that must never cross heading boundaries.",
+    )
+    other_doc_1 = make_chunk(
+        "3.13.18",
+        "runner",
+        0,
+        tg_heading,
+        "Runner document header before index 1.",
+        other_url,
+    )
+    other_doc_2 = make_chunk(
+        "3.13.18",
+        "runner",
+        1,
+        tg_heading,
+        "Different document sharing the same heading title must stay isolated from doc_asyncio.",
+        other_url,
+    )
+    v312_0 = make_chunk("3.12.16", "asyncio", 0, tg_heading, "Python 3.12 anchor intro text here.")
+    v312_1 = make_chunk(
+        "3.12.16",
+        "asyncio",
+        1,
+        tg_heading,
+        "Python 3.12 sibling text that must never leak into Python 3.13 queries or lookups.",
+    )
+
+    chunks_313 = (c0, c1, c2, c3, c4, c5, c6, other_doc_1, other_doc_2)
+    plan_313 = prepare_plan(chunks_313, profile, "clean-v2")
+    plan_312 = prepare_plan((v312_0, v312_1), profile, "clean-v2")
+
+    v_anchor = (1.0,) + (0.0,) * 383
+    v_off = (0.0, 1.0) + (0.0,) * 382
+    vectors_313 = {
+        c.content_hash: (v_anchor if c.chunk_id == c1.chunk_id else v_off) for c in chunks_313
+    }
+    vectors_312 = {c.content_hash: v_anchor for c in (v312_0, v312_1)}
+    repo.publish(plan_313, vectors_313)
+    repo.publish(plan_312, vectors_312)
+
+    siblings = repo.section_siblings(plan_313.scope, [c1], max_per_anchor=3, max_total=4)
+    assert [hit.chunk.chunk_id for hit in siblings] == [c3.chunk_id, c4.chunk_id]
+
+    class StubEmbedder:
+        @property
+        def profile(self) -> EmbeddingProfile:
+            return profile
+
+        def token_counts(self, texts: list[str]) -> tuple[int, ...]:
+            return tuple(len(t.split()) for t in texts)
+
+        def embed(self, texts: list[str]) -> tuple[tuple[float, ...], ...]:
+            return tuple(v_anchor for _ in texts)
+
+    hybrid = HybridSearch(
+        SemanticSearch(StubEmbedder(), repo),
+        KeywordSearch(repo),
+        config=HybridConfig(semantic_candidates=1, keyword_candidates=1),
+    )
+    result = hybrid.search("What is asyncio.TaskGroup?", plan_313.scope, top_k=10)
+    ids = [hit.chunk.chunk_id for hit in result.hits]
+    assert ids[:3] == [c1.chunk_id, c3.chunk_id, c4.chunk_id]
+    assert all(hit.chunk.version == "3.13.18" for hit in result.hits)
+    assert c2.chunk_id not in ids
+    assert c5.chunk_id not in ids
+    assert c6.chunk_id not in ids
+    assert other_doc_2.chunk_id not in ids
+
+
+def test_section_siblings_multi_anchor_no_cartesian_truncation_or_cross_doc_leak(database):
+    from hashlib import sha256
+
+    from app.database.contracts import prepare_plan
+    from app.database.postgres import PostgresVectorRepository
+    from app.ingestion.chunk_models import ChunkPart, DocumentChunk
+    from app.services.embeddings.models import EmbeddingProfile
+
+    engine, _config = database
+    repo = PostgresVectorRepository(engine)
+    profile = EmbeddingProfile(
+        model_name="test-cartesian-384",
+        model_revision="a" * 40,
+        dimension=384,
+        max_tokens=256,
+        tokenizer_sha256="b" * 64,
+        implementation="test-v1",
+    )
+
+    def make_doc(doc_key: str, count: int, anchor_idx: int, section: str) -> list[DocumentChunk]:
+        doc_id = "doc_" + sha256(f"cart:{doc_key}".encode()).hexdigest()
+        target_hp = ("Top\u00b6", section)
+        other_hp = ("Top\u00b6", f"Distractor_{doc_key}\u00b6")
+        url = f"https://docs.python.org/3.13/library/{doc_key}.html"
+        result: list[DocumentChunk] = []
+        for idx in range(count):
+            hp = target_hp if anchor_idx <= idx <= anchor_idx + 3 else other_hp
+            text = (
+                f"{doc_key} chunk {idx}: explanatory documentation describing {section} "
+                f"semantics cleanly for bounded multi-anchor sibling recovery verification."
+            )
+            content = f"{hp[-1]}\n\n{text}"
+            result.append(
+                DocumentChunk(
+                    chunk_id="chunk_" + sha256(f"{doc_key}:{idx}:{content}".encode()).hexdigest(),
+                    document_id=doc_id,
+                    library_name="python",
+                    version="3.13.18",
+                    heading_path=hp,
+                    source_url=url,
+                    content_hash=sha256(content.encode("utf-8")).hexdigest(),
+                    chunk_index=idx,
+                    content=content,
+                    parts=(
+                        ChunkPart("heading", hp[-1], url, 0, 0, len(hp[-1])),
+                        ChunkPart("text", text, url, 1, 0, len(text)),
+                    ),
+                )
+            )
+        return result
+
+    # Reproduces the Cartesian (doc_ids x target_indexes) overflow:
+    # 3 anchors across 3 docs require 9 disjoint indexes (1..3, 11..13, 21..23).
+    # All 3 docs have rows at those indexes; doc_C siblings (21..23) were dropped by LIMIT 20.
+    doc_a = make_doc("doc_a", 25, 10, "SectionA\u00b6")
+    doc_b = make_doc("doc_b", 25, 0, "SectionB\u00b6")
+    doc_c = make_doc("doc_c", 25, 20, "SectionC\u00b6")
+    all_chunks = tuple([*doc_a, *doc_b, *doc_c])
+    plan = prepare_plan(all_chunks, profile, "clean-v2")
+    vec = (1.0,) + (0.0,) * 383
+    repo.publish(plan, {c.content_hash: vec for c in all_chunks})
+
+    anchors = [doc_a[10], doc_b[0], doc_c[20]]
+    siblings = repo.section_siblings(plan.scope, anchors, max_per_anchor=3, max_total=9)
+    sib_ids = [hit.chunk.chunk_id for hit in siblings]
+    expected = [
+        *[c.chunk_id for c in doc_a[11:14]],
+        *[c.chunk_id for c in doc_b[1:4]],
+        *[c.chunk_id for c in doc_c[21:24]],
+    ]
+    assert sib_ids == expected
+    assert len(sib_ids) == 9
+    for hit in siblings:
+        assert hit.chunk.heading_path in {
+            ("Top\u00b6", "SectionA\u00b6"),
+            ("Top\u00b6", "SectionB\u00b6"),
+            ("Top\u00b6", "SectionC\u00b6"),
+        }

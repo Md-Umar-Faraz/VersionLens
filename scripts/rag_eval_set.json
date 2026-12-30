@@ -8,6 +8,18 @@
     "question": "What is asyncio.TaskGroup and how does it manage tasks?",
     "expected_status": "answered",
     "expected_evidence_substring": "asynchronous context manager holding a group of tasks",
+    "expected_answer_aspects": [
+      ["asynchronous context manager", "async with"],
+      ["create_task"],
+      ["awaited", "waits for"],
+      [
+        "remaining tasks in the group are cancelled",
+        "remaining tasks in the TaskGroup are cancelled",
+        "other tasks are cancelled",
+        "ExceptionGroup",
+        "BaseExceptionGroup"
+      ]
+    ],
     "expected_url_prefix": "https://docs.python.org/3.12/"
   },
   {
@@ -118,6 +130,11 @@
     "question": "How does TaskGroup handle an exception raised by one of its tasks and how does it interact with remaining tasks?",
     "expected_status": "answered",
     "expected_evidence_substring": "remaining tasks in the group are cancelled",
+    "expected_answer_aspects": [
+      ["CancelledError"],
+      ["remaining tasks in the group are cancelled", "other tasks"],
+      ["ExceptionGroup", "BaseExceptionGroup"]
+    ],
     "expected_url_prefix": "https://docs.python.org/3.12/"
   },
   {
@@ -129,6 +146,11 @@
     "question": "What is asyncio.TaskGroup and when does it await tasks?",
     "expected_status": "answered",
     "expected_evidence_substring": "asynchronous context manager holding a group of tasks",
+    "expected_answer_aspects": [
+      ["asynchronous context manager", "async with"],
+      ["create_task"],
+      ["awaited", "waits for"]
+    ],
     "expected_url_prefix": "https://docs.python.org/3.13/"
   },
   {
@@ -184,6 +206,10 @@
     "question": "What changed in Python 3.13 when calling TaskGroup.create_task if the task group is not active?",
     "expected_status": "answered",
     "expected_evidence_substring": "Close the given coroutine if the task group is not active",
+    "expected_answer_aspects": [
+      ["Close the given coroutine", "close the coroutine"],
+      ["not active", "inactive"]
+    ],
     "expected_url_prefix": "https://docs.python.org/3.13/"
   },
   {
@@ -228,6 +254,10 @@
     "question": "How does asyncio.wait_for behave if a timeout occurs?",
     "expected_status": "answered",
     "expected_evidence_substring": "When aw is cancelled due to a timeout",
+    "expected_answer_aspects": [
+      ["cancelled due to a timeout", "cancelled"],
+      ["TimeoutError", "waits for"]
+    ],
     "expected_url_prefix": "https://docs.python.org/3.13/"
   },
   {
@@ -250,6 +280,34 @@
     "question": "What are the three main types of awaitable objects in Python asyncio?",
     "expected_status": "answered",
     "expected_evidence_substring": "coroutines",
+    "expected_answer_aspects": [
+      ["coroutines", "coroutine"],
+      ["Tasks", "Task"],
+      ["Futures", "Future"]
+    ],
+    "expected_url_prefix": "https://docs.python.org/3.13/"
+  },
+  {
+    "id": "py313_13_taskgroup_concurrency",
+    "category": "python_3_13_18_nl",
+    "library_name": "python",
+    "version": "3.13.18",
+    "corpus_id": "corpus_a89016a6ea40eda1130cd678e42b53af3854bdba7371f15b88a7145e817ef75d",
+    "question": "What is asyncio.TaskGroup in Python, and how does it manage concurrent tasks?",
+    "expected_status": "answered",
+    "expected_evidence_substring": "asynchronous context manager holding a group of tasks",
+    "expected_answer_aspects": [
+      ["asynchronous context manager", "async with"],
+      ["create_task"],
+      ["waits for", "awaited", "implicitly waits"],
+      [
+        "remaining tasks in the group are cancelled",
+        "remaining tasks in the TaskGroup are cancelled",
+        "other tasks are cancelled",
+        "ExceptionGroup",
+        "BaseExceptionGroup"
+      ]
+    ],
     "expected_url_prefix": "https://docs.python.org/3.13/"
   },
   {

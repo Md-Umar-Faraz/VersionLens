@@ -39,6 +39,8 @@ services:
         value: "0"
       - key: VERSIONLENS_GENERATION__TIMEOUT_SECONDS
         value: "50"
+      - key: VERSIONLENS_GENERATION__CONTEXT_TOKENS
+        value: "8192"
       - key: VERSIONLENS_DATABASE_URL
         sync: false
       - key: OPENROUTER_API_KEY

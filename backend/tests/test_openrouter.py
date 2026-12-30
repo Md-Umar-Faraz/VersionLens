@@ -263,7 +263,7 @@ async def test_other_http_error_maps_to_generation_error(monkeypatch):
         ),
         FakeResponse(chat_completion_body(prompt_tokens=0)),
         FakeResponse(chat_completion_body(completion_tokens=999)),
-        FakeResponse(chat_completion_body(prompt_tokens=5000)),
+        FakeResponse(chat_completion_body(prompt_tokens=9000)),
     ],
 )
 async def test_malformed_openrouter_responses_rejected(monkeypatch, response, caplog):
@@ -654,3 +654,18 @@ def test_reasoning_effort_validation_and_env_parsing(monkeypatch):
     monkeypatch.setenv("VERSIONLENS_GENERATION__REASONING_EFFORT", "   ")
     blank = Settings(_env_file=None)
     assert blank.generation.reasoning_effort is None
+
+
+async def test_openrouter_explicit_4096_context_rejects_5000_prompt_tokens(monkeypatch):
+    from app.services.generation.models import GenerationRequest
+
+    default_cfg = openrouter_config()
+    assert default_cfg.context_tokens == 8192
+    assert default_cfg.input_budget == 6912
+
+    compact_cfg = default_cfg.model_copy(update={"context_tokens": 4096})
+    assert compact_cfg.input_budget == 2816
+    install_session(monkeypatch, FakeResponse(chat_completion_body(prompt_tokens=5000)))
+    provider = OpenRouterProvider(compact_cfg, SecretStr(FAKE_KEY))
+    with pytest.raises(InvalidGeneration):
+        await provider.generate(GenerationRequest("system", "question", "{}"))

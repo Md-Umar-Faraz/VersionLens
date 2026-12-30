@@ -137,3 +137,54 @@ def test_generation_invalid_limits(options):
 
     with pytest.raises(ValidationError):
         GenerationConfig(**options)
+
+
+def test_openrouter_default_context_tokens_is_8192_and_ollama_remains_4096(monkeypatch):
+    from app.core.config import Settings
+    from app.services.generation.models import GenerationConfig
+
+    ollama_cfg = GenerationConfig()
+    assert ollama_cfg.provider == "ollama"
+    assert ollama_cfg.context_tokens == 4096
+    assert ollama_cfg.input_budget == 2816
+
+    openrouter_cfg = GenerationConfig(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        model="openrouter/free",
+    )
+    assert openrouter_cfg.context_tokens == 8192
+    assert openrouter_cfg.input_budget == 6912
+    assert openrouter_cfg.output_tokens == 768
+    assert openrouter_cfg.template_reserve == 512
+
+    monkeypatch.setenv("VERSIONLENS_GENERATION__PROVIDER", "openrouter")
+    default_env_settings = Settings(_env_file=None)
+    assert default_env_settings.generation.context_tokens == 8192
+    assert default_env_settings.generation.input_budget == 6912
+
+    monkeypatch.setenv("VERSIONLENS_GENERATION__PROVIDER", "openrouter")
+    monkeypatch.setenv("VERSIONLENS_GENERATION__CONTEXT_TOKENS", "4096")
+    override_settings = Settings(_env_file=None)
+    assert override_settings.generation.provider == "openrouter"
+    assert override_settings.generation.context_tokens == 4096
+    assert override_settings.generation.input_budget == 2816
+
+    monkeypatch.delenv("VERSIONLENS_GENERATION__CONTEXT_TOKENS", raising=False)
+    prod_settings = Settings(
+        _env_file=None,
+        environment="production",
+        database_url="postgresql+psycopg://versionlens_app:pw@db.example:5432/versionlens",
+        cors_origins=["https://web.example.com"],
+        openrouter_api_key="sk-or-test-key",
+        generation={
+            "provider": "openrouter",
+            "timeout_seconds": 99,
+            "validation_retries": 2,
+        },
+    )
+    assert prod_settings.generation.context_tokens == 8192
+    assert prod_settings.generation.input_budget == 6912
+    assert prod_settings.generation.output_tokens == 768
+    assert prod_settings.generation.timeout_seconds == 50
+    assert prod_settings.generation.validation_retries == 0

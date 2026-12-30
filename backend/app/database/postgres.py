@@ -15,6 +15,7 @@ from sqlalchemy import (
     bindparam,
     func,
     literal_column,
+    or_,
     select,
     text,
     update,
@@ -486,3 +487,93 @@ class PostgresVectorRepository:
                 return tuple(hits)
         except SQLAlchemyError as error:
             raise StorageError("Semantic search failed") from error
+
+    def section_siblings(
+        self,
+        scope: CorpusScope,
+        anchors: Sequence[DocumentChunk],
+        *,
+        max_per_anchor: int = 3,
+        max_total: int = 4,
+    ) -> tuple[SearchHit, ...]:
+        """Fetch bounded following chunks within the exact same corpus, document, and section."""
+        if not anchors:
+            return ()
+        if type(max_per_anchor) is not int or not 1 <= max_per_anchor <= 5:
+            raise ValueError("max_per_anchor must be from 1 to 5")
+        if type(max_total) is not int or not 1 <= max_total <= 10:
+            raise ValueError("max_total must be from 1 to 10")
+        bounded_anchors = tuple(anchors[:3])
+        for anchor in bounded_anchors:
+            if (anchor.library_name, anchor.version) != (scope.library_name, scope.version):
+                raise ValueError("Anchor violates requested scope")
+
+        anchor_ids = {anchor.chunk_id for anchor in bounded_anchors}
+        chunk_index_expr: Any = literal_column("(chunks.payload ->> 'chunk_index')::int")
+        pair_predicates = [
+            and_(
+                chunks.c.document_id == anchor.document_id,
+                chunk_index_expr > anchor.chunk_index,
+                chunk_index_expr <= anchor.chunk_index + max_per_anchor,
+            )
+            for anchor in bounded_anchors
+        ]
+        if not pair_predicates:
+            return ()
+
+        limit = len(bounded_anchors) * max_per_anchor
+        statement = (
+            select(chunks.c.payload)
+            .select_from(
+                corpora.join(members, corpora.c.corpus_id == members.c.corpus_id).join(
+                    chunks, chunks.c.chunk_id == members.c.chunk_id
+                )
+            )
+            .where(
+                _scope_filter(scope),
+                or_(*pair_predicates),
+            )
+            .order_by(chunks.c.document_id, chunk_index_expr, chunks.c.chunk_id)
+            .limit(limit)
+        )
+        try:
+            with self.engine.connect() as connection:
+                rows = list(connection.execute(statement).mappings())
+        except SQLAlchemyError as error:
+            raise StorageError("Sibling chunk lookup failed") from error
+
+        candidates: list[DocumentChunk] = []
+        for row in rows:
+            payload = dict(row["payload"])
+            payload["heading_path"] = tuple(payload["heading_path"])
+            payload["parts"] = tuple(ChunkPart(**p) for p in payload["parts"])
+            chunk = DocumentChunk(**payload)
+            if (chunk.library_name, chunk.version) != (scope.library_name, scope.version):
+                raise MetadataConflict("Stored chunk violates requested scope")
+            if chunk.chunk_id not in anchor_ids:
+                candidates.append(chunk)
+
+        selected: list[SearchHit] = []
+        seen_ids: set[str] = set()
+        for anchor in bounded_anchors:
+            for chunk in candidates:
+                if chunk.chunk_id in seen_ids:
+                    continue
+                if (
+                    chunk.document_id == anchor.document_id
+                    and chunk.heading_path == anchor.heading_path
+                    and anchor.chunk_index
+                    < chunk.chunk_index
+                    <= anchor.chunk_index + max_per_anchor
+                    and sum(
+                        len(p.text.strip())
+                        for p in chunk.parts
+                        if p.kind == "text" and not p.is_overlap
+                    )
+                    >= 60
+                ):
+                    selected.append(SearchHit(chunk, 0.0, scope))
+                    seen_ids.add(chunk.chunk_id)
+                    if len(selected) >= max_total:
+                        return tuple(selected)
+        return tuple(selected)
